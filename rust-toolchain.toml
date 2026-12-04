@@ -1,0 +1,8 @@
+# CI pins the exact release (1.100) via RUSTUP_TOOLCHAIN in .github/workflows.
+# Locally this follows the installed stable so rustup never downloads a second
+# copy of the same compiler. Switch to channel = "1.100" to pin here as well.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

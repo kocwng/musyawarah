@@ -1,0 +1,12 @@
+# One seed, one universe: nothing in the simulator may depend on hash order,
+# wall-clock time or thread scheduling. clippy enforces it (`make lint`, CI).
+# The CLI times runs and sweeps on threads, so it opts out at its crate root.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order is randomized per process; use BTreeMap or a Vec" },
+    { path = "std::collections::HashSet", reason = "iteration order is randomized per process; use BTreeSet or a Vec" },
+    { path = "std::time::Instant", reason = "wall-clock time breaks determinism; use the simulator's virtual clock" },
+    { path = "std::time::SystemTime", reason = "wall-clock time breaks determinism; use the simulator's virtual clock" },
+]
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "thread scheduling breaks determinism; the simulator is single-threaded" },
+]
