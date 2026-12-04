@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # pins the compiler; overrides channel = "stable" in rust-toolchain.toml
+  RUSTUP_TOOLCHAIN: "1.100"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust 1.100
+        run: rustup toolchain install 1.100 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --workspace --release
+
+      - name: sweep 10,000 seeds, no bug
+        run: make sweep SEEDS=10000 BUG=none
+
+      # commit-old-term first fails at seed 647 and only ~1 seed in 2,000
+      # catches it; 30,000 keeps the gate stable when the random stream shifts
+      - name: hunt (must catch all five bugs within 30,000 seeds)
+        run: make hunt SEEDS=30000
+
+      - name: wasm
+        run: make wasm
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: determinism (native x86_64 vs wasm32, byte for byte)
+        run: make determinism

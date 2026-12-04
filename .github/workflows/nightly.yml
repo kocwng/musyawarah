@@ -1,0 +1,109 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "seeds per shard (4 shards)"
+        default: "500000"
+      start:
+        description: "first seed (empty: run_number * 2,000,000)"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.100"
+  # a fresh 2M-seed block per run; run_number keeps it reproducible (the replay page takes seeds up to 2^53 - 1)
+  BLOCK: 2000000
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust 1.100
+        run: rustup toolchain install 1.100 --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: make cli
+
+      - name: sweep shard ${{ matrix.shard }}, bug none
+        env:
+          SEEDS: ${{ inputs.seeds || '500000' }}
+          START: ${{ inputs.start }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          base=${START:-$((GITHUB_RUN_NUMBER * BLOCK))}
+          echo "run $GITHUB_RUN_NUMBER: block starts at seed $base"
+          scripts/nightly.sh sweep $((base + SHARD * SEEDS)) "$SEEDS"
+
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-sweep-${{ matrix.shard }}
+          path: nightly-out/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  explore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust 1.100
+        run: rustup toolchain install 1.100 --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: make cli
+
+      - name: explore every schedule at the default bound
+        run: scripts/nightly.sh explore
+
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-explore
+          path: nightly-out/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    needs: [sweep, explore]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # nothing to download when a job died before testing (e.g. the build)
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: nightly-*
+          path: nightly
+
+      - name: open or comment on the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: scripts/nightly.sh issue nightly
