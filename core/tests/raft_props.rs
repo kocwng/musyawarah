@@ -18,7 +18,7 @@
 mod common;
 
 use common::*;
-use musyawarah::raft::{ELECTION_MAX_MS, HEARTBEAT_MS};
+use musyawarah::raft::{ELECTION_MAX_MS, ELECTION_MIN_MS, HEARTBEAT_MS};
 use musyawarah::{Bugs, Command, Entry, Index, Message, Op, Persistent, Role};
 
 fn bug(name: &str) -> Bugs {
@@ -318,6 +318,217 @@ fn vote_from_an_earlier_candidacy_does_not_count() {
     c.assert_safe();
 }
 
+/*
+ * S2 grants S1 its vote, but the grant is lost. S1 resends RequestVote to the
+ * peers that have not answered (every HEARTBEAT_MS, well before its election
+ * timeout). S2 already voted for S1 in this term, so it must say yes again,
+ * and S1 wins without starting a new term.
+ */
+#[test]
+fn lost_grant_is_granted_again_on_the_resent_request() {
+    let mut c = Cluster::new(3, Bugs::none(), 20);
+    c.timeout(1);
+    c.drop_matching(|e| e.is(1, 3));
+    assert!(c.deliver_first(|e| e.is_vote_req() && e.is(1, 2)));
+    assert_eq!(c.queued_vote(2, 1), Some(true));
+    c.drop_matching(|e| e.is(2, 1));
+
+    c.fire(1);
+    assert_eq!(
+        (c.node(1).role(), c.node(1).term()),
+        (Role::Candidate, 1),
+        "a resend, not a new election\n{}",
+        c.report()
+    );
+    c.drop_matching(|e| e.is(1, 3));
+    assert!(c.deliver_first(|e| e.is_vote_req() && e.is(1, 2)), "S1 resends to the silent peer\n{}", c.report());
+    assert_eq!(c.queued_vote(2, 1), Some(true), "S2 voted for S1 in term 1 already\n{}", c.report());
+    assert!(c.deliver_first(|e| e.is(2, 1)));
+    assert_eq!((c.node(1).role(), c.node(1).term()), (Role::Leader, 1), "{}", c.report());
+    c.assert_safe();
+}
+
+// ---- election timers -------------------------------------------------------------
+
+/*
+ * Figure 2: a follower becomes a candidate only if its election timeout
+ * elapses without hearing from the leader or granting a vote. So a grant
+ * starts a full, freshly drawn timeout. The request arrives late (100 ms of
+ * latency) so that the voter's boot deadline is already too early to pass.
+ */
+#[test]
+fn granting_a_vote_restarts_the_voters_election_timer() {
+    let mut c = Cluster::new(3, Bugs::none(), 21);
+    c.latency = (100, 100);
+    c.timeout(1);
+    assert!(c.deliver_first(|e| e.is_vote_req() && e.is(1, 2)));
+    assert_eq!(c.queued_vote(2, 1), Some(true));
+    let granted_at = c.now;
+    let deadline = c.node(2).next_deadline();
+    assert!(
+        (granted_at + ELECTION_MIN_MS..=granted_at + ELECTION_MAX_MS).contains(&deadline),
+        "S2 granted at t={granted_at} but would time out at t={deadline}\n{}",
+        c.report()
+    );
+    c.assert_safe();
+}
+
+/*
+ * Only a granted vote holds off the voter's own candidacy (§5.2). A rejected
+ * RequestVote of the voter's current term must leave its timer alone, or a
+ * stale candidate could keep an up-to-date node from ever campaigning.
+ */
+#[test]
+fn rejecting_a_stale_candidate_leaves_the_voters_election_timer_alone() {
+    let disk = |term, log| Persistent { term, voted_for: None, log };
+    let mut c = Cluster::with_disks(
+        vec![
+            disk(2, vec![put(1, 1)]), // campaigns into term 3 with a stale log
+            disk(3, vec![put(1, 1), put(3, 5)]),
+            disk(3, vec![put(1, 1), put(3, 5)]),
+        ],
+        Bugs::none(),
+        22,
+    );
+    let before = c.node(2).next_deadline();
+    c.timeout(1);
+    assert_eq!(c.node(1).term(), c.node(2).term(), "the request is of S2's current term");
+    assert!(c.deliver_first(|e| e.is_vote_req() && e.is(1, 2)));
+    assert_eq!(c.queued_vote(2, 1), Some(false), "S1's log is behind S2's");
+    assert_eq!(c.node(2).next_deadline(), before, "a refused vote restarted S2's timer\n{}", c.report());
+    c.assert_safe();
+}
+
+#[test]
+fn rejecting_a_second_candidate_leaves_the_voters_election_timer_alone() {
+    let mut c = Cluster::new(3, Bugs::none(), 23);
+    c.timeout(1);
+    c.drop_matching(|e| e.is(1, 3));
+    assert!(c.deliver_first(|e| e.is_vote_req() && e.is(1, 2)));
+    assert_eq!(c.queued_vote(2, 1), Some(true));
+    let after_grant = c.node(2).next_deadline();
+
+    // S3 never heard of S1 and campaigns in the same term 1.
+    c.timeout(3);
+    assert_eq!((c.node(3).role(), c.node(3).term()), (Role::Candidate, 1));
+    c.fire(3); // its resend, 50 ms later
+    assert!(c.deliver_first(|e| e.is_vote_req() && e.is(3, 2)));
+    assert!(c.deliver_first(|e| e.is_vote_req() && e.is(3, 2)));
+    assert_eq!(c.queued_vote(2, 3), Some(false), "S2 already voted for S1 in term 1");
+    assert_eq!(c.node(2).next_deadline(), after_grant, "a refused vote restarted S2's timer\n{}", c.report());
+    c.assert_safe();
+}
+
+#[test]
+fn heartbeats_keep_restarting_the_followers_election_timers() {
+    let mut c = Cluster::new(3, Bugs::none(), 24);
+    c.elect(1);
+    for _ in 0..10 {
+        c.heartbeat(1);
+        for id in [2, 3] {
+            let deadline = c.node(id).next_deadline();
+            assert!(
+                deadline >= c.now + ELECTION_MIN_MS,
+                "n{id} would time out at t={deadline} right after a heartbeat\n{}",
+                c.report()
+            );
+        }
+    }
+    c.assert_safe();
+}
+
+/*
+ * A leader keeps no election timer. Once deposed, it needs a fresh one rather
+ * than the deadline it drew as a candidate long ago, or it campaigns at once.
+ * Here it steps down on a higher-term AppendEntries rejection, the one way
+ * down that does not also restart the timer through a grant or a heartbeat.
+ */
+#[test]
+fn deposed_leader_gets_a_fresh_election_timer() {
+    let mut c = Cluster::new(3, Bugs::none(), 25);
+    c.elect(1);
+    c.heartbeat(1);
+    c.isolate(&[3]);
+    c.timeout(3);
+    c.drop_matching(|e| e.from == 3);
+    for _ in 0..8 {
+        c.heartbeat(1);
+    }
+    c.heal();
+    c.fire(1);
+    assert!(c.deliver_first(|e| e.is(1, 3)));
+    assert!(c.deliver_first(|e| e.is(3, 1)));
+    assert_eq!((c.node(1).role(), c.node(1).term()), (Role::Follower, 2), "{}", c.report());
+    assert!(
+        c.node(1).next_deadline() >= c.now + ELECTION_MIN_MS,
+        "S1 stepped down at t={} with deadline t={}\n{}",
+        c.now,
+        c.node(1).next_deadline(),
+        c.report()
+    );
+    c.assert_safe();
+}
+
+// ---- quorum sizes ------------------------------------------------------------------
+
+#[test]
+fn single_node_cluster_elects_itself_and_commits_alone() {
+    let mut c = Cluster::new(1, Bugs::none(), 26);
+    c.timeout(1);
+    assert_eq!((c.node(1).role(), c.node(1).term()), (Role::Leader, 1), "it is its own majority\n{}", c.report());
+    assert_eq!(c.node(1).commit_index(), 1, "the no-op commits at once");
+    let cmd = c.propose(1).unwrap();
+    assert_eq!(c.node(1).commit_index(), 2, "{}", c.report());
+    assert_eq!(c.applied_indices(1), vec![1, 2]);
+    assert!(c.committed_everywhere(&cmd));
+    assert!(c.queue.is_empty(), "nobody to talk to");
+    c.assert_safe();
+}
+
+#[test]
+fn even_sized_clusters_need_more_than_half() {
+    // Four nodes: itself plus one is half, not a majority.
+    let mut c = Cluster::new(4, Bugs::none(), 27);
+    c.timeout(1);
+    assert!(c.deliver_first(|e| e.is_vote_req() && e.is(1, 2)));
+    assert!(c.deliver_first(|e| e.is(2, 1)));
+    assert_eq!(c.node(1).role(), Role::Candidate, "2 of 4 votes\n{}", c.report());
+    assert!(c.deliver_first(|e| e.is_vote_req() && e.is(1, 3)));
+    assert!(c.deliver_first(|e| e.is(3, 1)));
+    assert_eq!(c.node(1).role(), Role::Leader, "3 of 4 votes\n{}", c.report());
+    c.assert_safe();
+
+    // Two nodes: its own vote is not enough.
+    let mut c = Cluster::new(2, Bugs::none(), 28);
+    c.timeout(1);
+    assert_eq!(c.node(1).role(), Role::Candidate, "1 of 2 votes\n{}", c.report());
+    assert!(c.deliver_first(|e| e.is_vote_req() && e.is(1, 2)));
+    assert!(c.deliver_first(|e| e.is(2, 1)));
+    assert_eq!(c.node(1).role(), Role::Leader, "2 of 2 votes\n{}", c.report());
+    c.assert_safe();
+}
+
+/*
+ * Grants that arrive after the election is won (late or duplicated) are for a
+ * question the leader no longer asks. Counting them again would rerun
+ * become_leader and append a second no-op in the same term.
+ */
+#[test]
+fn late_grants_do_not_make_a_leader_start_over() {
+    let mut c = Cluster::new(3, Bugs::none(), 29);
+    c.timeout(1);
+    c.deliver_matching(Envelope::is_vote_req);
+    c.duplicate_matching(|e| e.is(2, 1));
+    assert!(c.deliver_first(|e| e.is(2, 1)));
+    assert_eq!(c.node(1).role(), Role::Leader);
+    assert_eq!(c.deliver_matching(Envelope::is_vote_resp), 2, "S3's grant and S2's copy");
+    assert_eq!(c.log_of(1), &[Entry { term: 1, cmd: None }], "one no-op per term\n{}", c.report());
+    c.deliver_all();
+    c.heartbeat(1);
+    assert_eq!(c.log_of(3), c.log_of(1));
+    c.assert_safe();
+}
+
 // ---- replication: stale, reordered and duplicated messages --------------------
 
 #[test]
@@ -357,6 +568,44 @@ fn duplicated_success_response_is_counted_once() {
     assert!(c.deliver_first(|e| e.is(1, 3) && e.is_append()));
     assert!(c.deliver_first(|e| e.is(3, 1)));
     assert_eq!(c.node(1).commit_index(), 2);
+    c.assert_safe();
+}
+
+/*
+ * S3 misses indices 2 and 3, rejects the next heartbeat, and S1 probes it with
+ * a batch for 2..=3. Index 4 is proposed while that probe is out; the copy of
+ * the probe that carries it is lost. When the probe's success arrives, the
+ * one entry still waiting must go out right away, not a heartbeat later.
+ */
+#[test]
+fn success_that_ends_a_probe_sends_the_one_entry_still_waiting() {
+    let mut c = Cluster::new(3, Bugs::none(), 30);
+    c.elect(1);
+    c.heartbeat(1);
+    c.isolate(&[3]);
+    for _ in 0..2 {
+        c.propose(1).unwrap(); // indices 2, 3
+    }
+    c.deliver_all();
+    c.heal();
+
+    c.fire(1);
+    assert!(c.deliver_first(|e| e.is(1, 3)));
+    assert!(c.deliver_first(|e| e.is(3, 1)), "S3 rejects\n{}", c.report());
+    assert!(c.queue.iter().any(|e| e.is(1, 3) && e.appends_from(2) && e.covers(3)), "probe\n{}", c.report());
+    c.propose(1).unwrap(); // index 4
+    c.drop_matching(|e| e.is(1, 3) && e.covers(4));
+
+    assert!(c.deliver_first(|e| e.is(1, 3) && e.covers(3)));
+    assert!(c.deliver_first(|e| e.is(3, 1) && e.acks(3)));
+    assert!(
+        c.queue.iter().any(|e| e.is(1, 3) && e.appends_from(4)),
+        "S1 knows S3 holds 3 of its 4 entries but sends nothing\n{}",
+        c.report()
+    );
+    c.deliver_all();
+    c.heartbeat(1);
+    assert_eq!(c.log_of(3), c.log_of(1));
     c.assert_safe();
 }
 
