@@ -210,9 +210,13 @@ With leader completeness checked directly, `commit-old-term` fails on 10 of 20,0
 
 ## Mutation testing
 
-<!-- placeholder: docs/mutation.md did not exist when this was written. Fill in from it: how many mutants of raft.rs, how many the sweep, hunt, explorer and property suite killed, and what the survivors were. -->
+A clean sweep only means something if the harness goes red when Raft is wrong. So I broke `raft.rs` on purpose, 67 times, with the kind of edits a tired person makes: a flipped comparison, an off-by-one, a forgotten timer reset, a dropped term check. Then I ran each mutant through the sweep, the property suite and the explorer.
 
-This section is waiting for the mutation-testing results.
+Fifteen of the mutants turned out to be equivalent. They change speed or message counts, never what a client can observe. Of the other 52, the harness killed 47, about 90%. <!-- measured: python3 scripts/mutate.py --scratch DIR --fresh, snapshot of 2026-12-04 10:49 WIB, before the lost-commit and apply-order checks existed; see docs/mutation.md --> The property suite killed the most, 46. The sweep killed 35, and 14 of those only through the liveness check, which surprised me. The explorer killed 9, none that the others missed.
+
+The five survivors taught me more than the kills. One changes the majority rule to `count * 2 >= cluster`, so half the cluster counts as a quorum. That is split brain at any even size, and nothing noticed, because every sweep runs five nodes. `replay --nodes 4` finds two leaders at seed 5. Another breaks a single-node cluster, which nothing runs either. The remaining three only hurt liveness: a voter refusing a resent request, and two ways of resetting the election timer at the wrong moment. Elections went up 15% under one of them and every check still passed.
+
+I also broke the checkers. Switching off linearizability lets `stale-read` through all 2,000 seeds, since no invariant sees it. Two checker mutants fired on correct Raft with no bug switched on, which is the reassuring direction: the clean baseline comes from checks that are awake. The full tables and the commands to rerun them are in [docs/mutation.md](mutation.md). The snapshot predates the two checks from the simulator review, so the sweep column there is a floor.
 
 ## What it costs
 

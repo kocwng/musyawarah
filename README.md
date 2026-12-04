@@ -122,7 +122,7 @@ Random seeds sample schedules. `musyawarah explore` enumerates them instead, for
 
 The whole thing is about 4,900 lines of Rust outside test modules. The Raft node is 719 of them. The simulator that tries to break it is 1,499. <!-- measured: per file, lines before the first #[cfg(test)] in core/src, cli/src and wasm/src, 2026-12-04 -->
 
-[docs/design.md](docs/design.md) covers all of this in depth. [docs/trace-format.md](docs/trace-format.md) describes the JSON the replay page reads.
+[docs/design.md](docs/design.md) covers all of this in depth. [docs/trace-format.md](docs/trace-format.md) describes the JSON the replay page reads. [docs/mutation.md](docs/mutation.md) measures the harness itself: I broke `raft.rs` 67 times and it caught 47 of the 52 mutants that change behavior, and the five it missed point at what to test next.
 
 ## Run it yourself
 
