@@ -2,6 +2,8 @@
 
 The simulator says "no violations" for thousands of seeds, and the property suite is green. That only means something if the harness would go red when the Raft code is wrong. So I broke `core/src/raft.rs` on purpose, 67 times, and counted how often the harness noticed. I also broke the checkers themselves, to see which of them actually carry weight.
 
+This page has two parts. Everything up to [After closing the gaps](#after-closing-the-gaps) is the first run, against a snapshot taken at 10:49 on 2026-12-04, and I have left it as it was, apart from a few headings: it is the record of what the harness missed then. The last part is where things stand now.
+
 ## Setup
 
 Each mutant is one small edit that a tired human could plausibly make: a flipped comparison, an off-by-one, a forgotten timer reset, a dropped term check, a min that should be a max. Renames and other no-ops are not in the list. The patches live in `scripts/mutate.py`, which copies the repo into a scratch directory, applies one mutant at a time, rebuilds, and runs three layers:
@@ -10,7 +12,7 @@ Each mutant is one small edit that a tired human could plausibly make: a flipped
 - The property suite, `cargo test --release --test raft_props` (the black-box suite, with its own per-step checker and chaos driver). Killed at 180 s.
 - The exhaustive explorer at the README bound (3 nodes, depth 9, one crash, one proposal), run through the ignored test `explore::tests::readme_bound_is_exhausted`.
 
-The code under test is a snapshot of the repo taken on 2026-12-04 at 10:49:05 WIB. Other work was landing in `raft.rs` and `sim.rs` at the same time, so the line numbers below refer to that snapshot, not to whatever is in the tree now. The snapshot also predates the `lost-commit` and `apply-order` checks that came out of the simulator review, so the sweep column is a floor for today's harness. A few anchors (R58, C02, C05, C09, C10) no longer match the current code, and the script reports them as `anchor-missing` rather than patching the wrong place.
+The code under test is a snapshot of the repo taken on 2026-12-04 at 10:49:05 WIB. Other work was landing in `raft.rs` and `sim.rs` at the same time, so the line numbers below refer to that snapshot, not to whatever is in the tree now. The snapshot also predates the `lost-commit` and `apply-order` checks that came out of the simulator review, so the sweep column was already a floor for the harness that followed. A few anchors (R58, C02, C05, C09, C10) no longer match the current code, and the script reports them as `anchor-missing` rather than patching the wrong place.
 
 ## Raft mutants
 
@@ -86,7 +88,7 @@ The code under test is a snapshot of the repo taken on 2026-12-04 at 10:49:05 WI
 | R66 | a success response does not advance the commit index (`raft.rs:500`) | survived | 19 failed | survived |
 | R67 | a stale RequestVote is answered granted: true (`raft.rs:563`) | seed 54, diverged (51/2000) | 2 failed | election safety |
 
-## Score
+## Score at 10:49
 
 All 67 raft mutants compiled. 47 were killed by at least one layer, 20 survived. After going through the survivors one by one, 15 of them are equivalent: on a correct cluster they behave the same, or differ only in speed or message count. That leaves 52 mutants that are real bugs.
 
@@ -143,7 +145,9 @@ What I read from this:
 
 I reran every survivor's sweep and compared the totals for the 2000 seeds with the unmutated tree (15,102,659 messages, 20,024 leaders elected, 958,971 client ops ok). I also ran the unit tests in `raft.rs`, which are not one of the three layers, to see whether they cover the hole.
 
-**Equivalent (15).** For R09, R21, R24, R37, R38, R44 and R52 the totals were identical to the baseline, digit for digit. R09 and R21 are not equivalent in general, see the gaps below.
+### Equivalent (15)
+
+For R09, R21, R24, R37, R38, R44 and R52 the totals were identical to the baseline, digit for digit. R09 and R21 are not equivalent in general, see the gaps below.
 
 - R24: the guard against a second leader in the same term is only reachable with a bug switched on.
 - R37: `>=` instead of `>` before applying; `apply_committed` has nothing new to do on equality.
@@ -156,7 +160,7 @@ I reran every survivor's sweep and compared the totals for the 2000 seeds with t
 - R60: a deposed leader keeps its old election deadline and campaigns right away. Not a Figure 2 rule; in this workload it slightly increased throughput (972,351 ops ok).
 - R64: a candidate never resends RequestVote, so a lost request costs a full election timeout. That resend is an optimization of this implementation; the unit test `candidate_resends_vote_requests_to_peers_that_have_not_answered` pins it.
 
-**Real gaps (5).**
+### Real gaps (5)
 
 - R09: single-node cluster never elects itself. The sweep, props and explorer never run a 1-node cluster. `musyawarah replay --nodes 1` fails on seed 0 (no-progress); the unmutated tree is clean on seeds 0 to 49. The unit test `single_node_elects_itself_and_commits_alone` catches it.
 - R21: `count * 2 >= cluster`: half the cluster counts as a majority. Identical to correct code for 3 and 5 nodes, split brain for even sizes, and nothing in the harness uses an even size. `musyawarah replay --nodes 4` finds two leaders in term 4 on seed 5; the unmutated tree is clean on seeds 0 to 299. No unit test catches it.
@@ -168,12 +172,14 @@ All five gaps are either about cluster sizes the harness never tries or about li
 
 ## What I would add
 
-1. **Run other cluster sizes.** A sweep shape with `--nodes 4` and one with `--nodes 1` (or 3) kills R21 and R09; I measured both with `replay`.
-2. **Check the Figure 8 rule inside the simulator**, the way the props checker already does: a leader may move its commit index only onto an entry of its own term. Props kill R51 with this rule; the sweep needs about 3300 seeds to stumble on the same bug through divergence.
-3. **A stricter liveness window.** Stop issuing new client ops about a second before the end, then require every op invoked after faults stop to complete and every live node's commit index to reach the leader's last index. R50, R54, R62 and R66 all leave the newest entry uncommitted until another proposal arrives; props kill them, the sweep cannot.
-4. **Keep a minority down through the liveness window** on some seeds. With all five nodes back up, R22 (needs 4 of 5) and R55 (leader does not count itself) look healthy; props kill both.
-5. **An efficiency budget.** Store the 2000-seed totals (leaders elected, client ops ok, messages) and fail on a drift beyond a few percent. That would turn R13 (+15% elections) and R14 (-2.5% ops) into failures, and flag the performance-only mutants without calling them safety bugs.
-6. **A scripted props test for the lost-grant resend** (R12): drop the first granted RequestVoteResp, deliver the resent RequestVote, and expect a second grant and a leader in the same term.
+This was the plan after the first run. The last section says what came of each item.
+
+1. Run other cluster sizes. A sweep shape with `--nodes 4` and one with `--nodes 1` (or 3) kills R21 and R09; I measured both with `replay`.
+2. Check the Figure 8 rule inside the simulator, the way the props checker already does: a leader may move its commit index only onto an entry of its own term. Props kill R51 with this rule; the sweep needs about 3300 seeds to stumble on the same bug through divergence.
+3. A stricter liveness window. Stop issuing new client ops about a second before the end, then require every op invoked after faults stop to complete and every live node's commit index to reach the leader's last index. R50, R54, R62 and R66 all leave the newest entry uncommitted until another proposal arrives; props kill them, the sweep cannot.
+4. Keep a minority down through the liveness window on some seeds. With all five nodes back up, R22 (needs 4 of 5) and R55 (leader does not count itself) look healthy; props kill both.
+5. An efficiency budget. Store the 2000-seed totals (leaders elected, client ops ok, messages) and fail on a drift beyond a few percent. That would turn R13 (+15% elections) and R14 (-2.5% ops) into failures, and flag the performance-only mutants without calling them safety bugs.
+6. A scripted props test for the lost-grant resend (R12): drop the first granted RequestVoteResp, deliver the resent RequestVote, and expect a second grant and a leader in the same term.
 
 ## Reproduce
 
@@ -190,3 +196,54 @@ The script never writes to the repo. It copies it (without `target/`) into `<scr
 On my laptop the main run (baseline plus 78 mutants) took 2944 s. A raft mutant averaged 41 s (R08 alone took 242 s because its props run hung), a checker mutant 14 s for its six sweeps. The cross run took 282 s.
 
 Each mutant is anchored to an exact snippet of the source. When the code moves on, a mutant whose snippet no longer matches is reported as `anchor-missing` instead of being applied somewhere else. Against the tree as it was when I finished, R58, C02, C05, C09 and C10 already no longer match, because `persistent()`, `check_applied` and the liveness check have changed since the snapshot.
+
+## After closing the gaps
+
+Everything in this section is measured on the tree as of 13:16 on 2026-12-04, not on the 10:49 snapshot. The sweep it talks about is the one CI runs now: the default 5-node shape plus `make sweep-shapes` at 1, 3 and 4 nodes, with the `old-term-commit`, `stuck-op` and `commit-lag` checks on top of `lost-commit` and `apply-order`.
+
+Five of the six items on the list above got built. Every gap mutant from the first run is now killed, and every mutant that only the property suite caught on a liveness or Figure 8 rule is now caught by the sweep as well. Sweep cells are first failing seed, kind, and failing seeds out of 2000, as before.
+
+| id | mutant | what closed it | caught now by | sweep now |
+|---|---|---|---|---|
+| R09 | single-node cluster never elects itself | sweep at 1 node; props test `single_node_cluster_elects_itself_and_commits_alone` | sweep at 1 node, props | seed 0, no-progress (2000/2000) at 1 node; survives at 5 |
+| R21 | `count * 2 >= cluster`, half is a majority | sweep at 4 nodes; props test `even_sized_clusters_need_more_than_half` | sweep at 4 nodes, props | seed 5, two-leaders (1281/2000: 983 lost-commit, 236 two-leaders, 62 diverged) at 4 nodes; survives at 5 |
+| R51 | advance_commit counts replicas of old-term entries (Figure 8) | the `old-term-commit` check: a leader may move its commit index only onto an entry of its own term | sweep, props | seed 0, old-term-commit (440/2000) |
+| R50 | advance_commit skips the last index | strict liveness: clients stop 1,500 ms before the end; `stuck-op` and `commit-lag` | sweep, props | seed 0, commit-lag (2000/2000) |
+| R54 | replicas_of uses > | strict liveness | sweep, props | seed 0, commit-lag (2000/2000) |
+| R62 | new leader appends no no-op | strict liveness, with the leader crash in the quiet tail | sweep, props | seed 6, commit-lag (165/2000) |
+| R66 | a success response does not advance the commit index | strict liveness | sweep, props | seed 0, commit-lag (1999/2000) |
+| R22 | has_quorum needs more than n/2+1 | quiet-phase faults: on 30% of seeds the (n-1)/2 least up-to-date followers stay crashed or cut off through the recovery | sweep, props | seed 0, no-progress (589/2000: 449 no-progress, 132 commit-lag, 8 stuck-op) |
+| R55 | replicas_of forgets to count the leader | quiet-phase faults | sweep, props | seed 0, no-progress (589/2000: 429 no-progress, 148 commit-lag, 12 stuck-op) |
+| R12 | vote_free refuses a repeated request from the candidate we voted for | props test `lost_grant_is_granted_again_on_the_resent_request` | props | survived |
+| R13 | granting a vote does not reset the election timer | props test `granting_a_vote_restarts_the_voters_election_timer` | props | survived |
+| R14 | every vote request resets the election timer, granted or not | props tests `rejecting_a_stale_candidate_leaves_the_voters_election_timer_alone` and `rejecting_a_second_candidate_leaves_the_voters_election_timer_alone` | props (and the sweep, barely) | seed 594, no-progress (1/2000) |
+
+The quiet-phase faults draw from their own random stream, seeded from the seed alone, so adding them left the fault, network, node and client streams exactly as they were. They hold followers only. A held leader would keep leading its side forever, since there is no CheckQuorum, and so would a candidate, which can still win with votes already in flight when the cut comes; clients that follow redirects to it never get through. The first version could hold an isolated candidate, and seed 35681 failed correct Raft exactly that way. Of the other seeds with 3 nodes or more, 30% crash the leader within 100 ms of the clients stopping and restart it 5 to 50 ms later, so whoever leads next has entries only its own no-op can commit. That is most likely where R62's 165 seeds come from: without its no-op, the new leader has no entry of its own term to commit, and no client proposal is coming to give it one.
+
+The new scripted tests in `raft_props.rs` also fail six mutants I had called equivalent: R18 (`late_grants_do_not_make_a_leader_start_over`), R41, R45 and R49 (all three `success_that_ends_a_probe_sends_the_one_entry_still_waiting`), R60 (`deposed_leader_gets_a_fresh_election_timer`) and R64 (`lost_grant_is_granted_again_on_the_resent_request` and `rejecting_a_second_candidate_leaves_the_voters_election_timer_alone`). I still count them as equivalent. They are safe and live either way, and the tests pin choices of this implementation, the same way exact term numbers pin R07. R26, killed in the first run already, now also fails `heartbeats_keep_restarting_the_followers_election_timers`.
+
+### Score now
+
+All 52 non-equivalent mutants are killed by at least one layer: 52 / 52. Counting the equivalent ones as misses, 58 / 67 = 86.6%, with R18, R41, R45, R49, R60 and R64 now among the kills.
+
+Nine mutants survive every layer, all of them from the equivalent list: R24, R30, R37, R38, R44, R46, R47, R48 and R52. The reasons in [Survivors](#survivors) still hold for each. In the first run, unit tests in `raft.rs` (not one of the three layers) already pinned R30, R46, R47 and R48.
+
+The sweep at 5 nodes now kills R22, R50, R51, R54, R55, R62 and R66 by itself, which props had to do alone before. R14 trips it on a single seed, which I would not lean on. R39 is still the one mutant only the sweep catches, and R07, R25, R40, R43 and R63 are still caught by props alone.
+
+### How I checked
+
+I did not rerun the whole table. In a scratch copy of the 13:16 tree, `scripts/mutate.py --only ... --no-explore` reran the 34 mutants whose status could have changed: the five gaps, the seven the sweep missed but props caught on a liveness or Figure 8 rule, all fifteen equivalents, the other props-only and sweep-only kills (R07, R25, R39, R40, R43, R63), and R26. Each of R12, R13 and R14 fails exactly the test written for it, listed in the table. The script sweeps only the default 5-node shape, so for R09 and R21 I applied the patch to the same scratch copy by hand and ran `musyawarah sweep --seeds 2000 --jobs 2 --nodes 1` and `--nodes 4`. The control runs of the unmutated copy at 1 and 4 nodes were clean. The other 33 raft mutants were killed by both the sweep and props in the first run; both layers have only grown stricter since, but I have not rerun them, nor the explorer column, nor the checker mutants. R58 is among those 33 and can no longer be applied: it, C02, C05, C09 and C10 still report `anchor-missing` against today's code.
+
+### The tester had a bug
+
+Closing the gaps found a bug in the simulator, not in Raft. Every op numbers its attempts from 1, and the client's timeout and resend timers matched on the attempt number alone. A timer an earlier op left in the queue could fire during a later op at the same attempt number and count as that op's timeout, so clients retried for no reason and sometimes gave up early. Seed 224 showed it once the stricter liveness checks were in. The timers now match on `(seq, attempt)`.
+
+That fix changed every seed's run, with the first difference at a median of about 348 ms of virtual time, so every seed number quoted on this page and elsewhere moved. On 20,000 seeds of correct Raft, ops with an unknown outcome fell from 29,355 to 20,629. `stale-read` dropped from about 27% of seeds to about 20%: part of what the linearizability check had been catching was clients the bug sent wandering to deposed leaders. The first run's survivor totals above (15,102,659 messages and so on) come from the old client model and cannot be compared with today's.
+
+`commit-old-term` changed the most, for a different reason. It used to fail only through its damage, on 0.05% of seeds with the first at 647; with the direct `old-term-commit` check it fails on 23.95% of seeds, the first at seed 0.
+
+Correct Raft passes 300,000 seeds at each of 1, 3, 4 and 5 nodes. Over 30,000 seeds the hunt catches every built-in bug: `forget-vote` at seed 5 (two-leaders), `skip-log-check` at 1 (lost-commit), `commit-old-term` at 0 (old-term-commit), `trust-leader-commit` at 0 (diverged) and `stale-read` at 7 (not-linearizable). Over 10,000 seeds at 5 nodes they fail on 2.69%, 75.36%, 23.95%, 10.80% and 19.91% of seeds.
+
+### Not built: a drift check
+
+Item 5, an efficiency budget, I left out on purpose. It would store per-shape totals for 2000 seeds (leaders elected, ops completed, messages) and fail on a drift of a few percent, which would have flagged R13 and R14 as numbers. The client timer fix is the argument against it: a simulator change that fixes a real bug moves every one of those totals, and so does any new fault or any change to a stream. A baseline that has to be re-recorded after each such change stops telling me anything. R13 and R14 are caught instead by tests that check the rule directly, and the remaining equivalents differ only in speed, which is not something I want CI to fail on.
