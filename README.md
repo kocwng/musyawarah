@@ -1,0 +1,189 @@
+# Musyawarah
+
+[![ci](https://github.com/kocwng/musyawarah/actions/workflows/ci.yml/badge.svg)](https://github.com/kocwng/musyawarah/actions/workflows/ci.yml)
+
+Raft written from scratch in Rust, and a deterministic simulator that spends all its time trying to break it. Every failure it finds is a seed number, and that seed replays exactly, in a terminal or in a browser.
+
+Musyawarah is how an Indonesian village meeting decides things. People keep deliberating until everyone agrees, and that agreement is called mufakat. Five Raft nodes have the same job, with crashes and a lossy network in the way.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/replay-dark.png">
+  <img alt="The replay page with five nodes, messages in flight and a timeline" src="docs/replay.png">
+</picture>
+
+The replay page at [kocwng.github.io/musyawarah](https://kocwng.github.io/musyawarah/) runs the real simulator compiled to WebAssembly. Each link below opens the first seed that catches one of the planted bugs, and playback stops at the violation.
+
+<!-- measured: ./target/release/musyawarah hunt --seeds 30000 --jobs 4, 2026-12-04 -->
+- [forget-vote, seed 87](https://kocwng.github.io/musyawarah/#seed=87&bug=forget-vote)
+- [skip-log-check, seed 0](https://kocwng.github.io/musyawarah/#seed=0&bug=skip-log-check)
+- [commit-old-term, seed 647](https://kocwng.github.io/musyawarah/#seed=647&bug=commit-old-term)
+- [trust-leader-commit, seed 4](https://kocwng.github.io/musyawarah/#seed=4&bug=trust-leader-commit)
+- [stale-read, seed 4](https://kocwng.github.io/musyawarah/#seed=4&bug=stale-read)
+
+## Why I built this
+
+Raft fits on one page of the paper. A first version elects leaders, replicates logs and passes every test I think to write. Whether it is correct is a different question.
+
+Each rule in Figure 2 guards against an interleaving where a crash, a late message and an election land within a few milliseconds of each other. A unit test only checks the scenario I already imagined. A test on real machines explores whatever the scheduler happens to do, and when it fails I cannot get the same failure twice.
+
+So I borrowed the approach of FoundationDB and TigerBeetle. The whole cluster runs in one thread on a virtual clock, and every random decision comes from one seeded generator. Message delays, drops, duplicates, partitions, crashes, election timeouts and client requests all follow from the seed. One seed is one universe. When it breaks an invariant, the bug report is a number.
+
+The Raft node uses only the standard library, with no crates anywhere in the workspace. It does no IO and reads no clock, so the simulator drives the actual node, not a model of it.
+
+## What the simulator catches
+
+A checker that never fails might simply be broken. To prove mine can fail, the node has switches for five classic Raft mistakes. `musyawarah hunt` turns each one on, runs seeds 0, 1, 2 and upward, and stops at the first seed that breaks an invariant.
+
+<!-- measured: ./target/release/musyawarah hunt --seeds 30000 --jobs 4 and rates --seeds 10000 --jobs 4, 2026-12-04 11:39, Apple M2 (8 cores) with other work running, load average about 6 -->
+
+| bug | what it breaks | first failing seed | failing seeds per 10,000 | caught as | time |
+|---|---|---:|---:|---|---:|
+| `forget-vote` | `voted_for` is not persisted, so a restarted node can vote twice in one term (§5.2) | 87 | 277 | `two-leaders` | 0.04 s |
+| `skip-log-check` | votes are granted without the "log at least as up to date" check (§5.4.1) | 0 | 7,664 | `lost-commit` | 0.00 s |
+| `commit-old-term` | a leader commits an older-term entry by counting replicas, the Figure 8 bug (§5.4.2) | 647 | 5 | `lost-commit` | 0.30 s |
+| `trust-leader-commit` | a follower commits past the entries the current AppendEntries actually checked | 4 | 1,266 | `diverged` | 0.00 s |
+| `stale-read` | a node that believes it leads answers a Get from local state without confirming leadership (§8) | 4 | 2,688 | `not-linearizable` | 0.00 s |
+
+The first failing seed is a rough measure of how narrow a bug's window is. A forgotten vote only matters if a node crashes right after voting and a second candidate of the same term reaches it after the restart. `commit-old-term` needs a follower more than one AppendEntries batch behind, uncommitted old-term entries and a competing newer log, all at once. Uniform random faults almost never line those up. So about half the seeds also fail on purpose at fragile moments, the way FoundationDB's buggify does, and each seed draws its own batch size. [docs/bugs.md](docs/bugs.md) walks through each bug by hand, and [docs/article.md](docs/article.md) tells the story of the hunt.
+
+The failing-seeds column says how much a clean sweep proves. `commit-old-term` is the rarest, caught by 5 of the first 10,000 seeds, a rate of about 0.05%. A clean sweep of 10,000 seeds, the size CI runs on every push, would miss a bug that rare 0.67% of the time. Five hits is a small sample, so I read that as rough odds. The nightly sweep of 2 million seeds misses it with a probability around e^-1000, which is zero for any practical purpose. `musyawarah rates` prints these numbers for every bug.
+
+An outside review of the simulator found two blind spots. It only noticed a lost committed entry once some node applied something different at that index, and it never checked that each node applies entries in order, without gaps or repeats. I added both checks, `lost-commit` and `apply-order`, and `commit-old-term`'s first failing seed dropped from 3,293 to 647.
+
+With every switch off, correct Raft went through 20,000 seeds with no violation. That sweep simulated 406,384 crashes, 35,010 partitions, 207,285 elected leaders and about 9.4 million completed client operations. It took 5.9 seconds, or 3,400 seeds/s and 39 million simulated events/s, on 4 threads of an M2 that had other work running (load average about 6 on 8 cores), so a quiet machine should do a little better. <!-- measured: ./target/release/musyawarah sweep --seeds 20000 --jobs 4, 2026-12-04 11:38, load average 5.6 before the run -->
+
+A nightly workflow sweeps a fresh block of 2 million seeds across four shards and runs the exhaustive explorer. If anything fails, it opens an issue, or comments on the open one, with the failing seed, a shrunk reproduction when shrink finds one, and a trace. <!-- from .github/workflows/nightly.yml and scripts/nightly.sh: 4 shards x 500,000 seeds -->
+
+## A minimal reproduction
+
+The first failing seed is usually a long, noisy run. `musyawarah shrink` walks it downhill the way a property-testing library shrinks a counterexample. It tries fewer nodes, clients and keys, a shorter fault phase and an earlier end, and keeps a step only if the run still fails the same way. The final case is replayed once with the bug switched off and must come out clean, so the bug is what makes it fail.
+
+Here is `forget-vote`, starting from seed 87.
+
+<!-- measured: ./target/release/musyawarah shrink --bug forget-vote --jobs 4, 2026-12-04 -->
+
+```
+$ musyawarah shrink --bug forget-vote
+first failing seed: 87 (88 seeds tried)
+...
+                         before            after
+seed                         87             1482
+nodes                         5                3
+clients                       3                0
+keys                          3                1
+fault_until            10000 ms           209 ms
+end                    13000 ms           209 ms
+messages                   1577                7
+events                     2446                9
+violation at            4444 ms           208 ms
+violation           two-leaders      two-leaders
+
+26921 simulator runs in 0.14s
+minimal: two leaders in term 1: node 1 and node 3 (t=208 ms)
+replay: musyawarah replay --seed 1482 --bug forget-vote --nodes 3 --clients 0 --keys 1 --fault-until 209 --end 209
+```
+
+Seven messages and no clients are enough. <!-- measured: ./target/release/musyawarah replay --seed 1482 --bug forget-vote --nodes 3 --clients 0 --keys 1 --fault-until 209 --end 209 --trace fv.json, 2026-12-04 --> Nodes 1 and 3 both run for term 1, and node 3's vote request to node 2 is slow. Node 2 votes for node 1 at 168 ms and crashes in the same millisecond. Node 1 wins at 170 ms. Node 2 restarts at 197 ms with term 1 on disk and no record of its vote. Node 3's request arrives two milliseconds later, node 2 grants it, and at 208 ms node 3 is the second leader of term 1.
+
+Shrunk runs use a non-default shape, so they replay in the CLI. The browser page runs the default five-node shape.
+
+## How it works
+
+```
+                          seed
+                           |
+                   +-------v--------+   handle_message, handle_timer, propose
+   3 clients ----> |   simulator    | --------------------------------------> +-----------+
+   (retries,       | virtual clock  |                                         | Raft node | x5
+    session dedup) | event queue    | <-------------------------------------- | no IO,    |
+                   | network, faults|        Vec<Output>: Send, Apply         | no clock  |
+                   +-------+--------+                                         +-----------+
+                           |
+          after every step | leaders per term, entry applied at each index
+            after the run  | client history
+                   +-------v--------+
+                   |    checkers    |  election safety, state machine safety,
+                   |                |  leader completeness, apply order,
+                   |                |  linearizability, liveness
+                   +----------------+
+```
+
+A node is a pure state machine. Time and messages come in as arguments, and messages to send and entries to apply come out as return values. A crash is the simulator dropping the struct and later building a new one from what `persistent()` returned, which is the term, the vote and the log. The commit index, the role and the node's key-value store are gone.
+
+The simulator pops events from one queue ordered by virtual time and insertion order. Each seed first draws how hostile its world is, from calm to brutal. Messages are delayed, reordered, dropped and duplicated. Partitions split off a minority, and some cut off the current leader on purpose. Nodes crash right after voting or mid-replication, and some come back within a few milliseconds. Each seed also picks how many entries fit in one AppendEntries, since a small batch is what exposes `commit-old-term`.
+
+Three clients send gets and puts, follow leader hints and retry on timeout. Every command carries `(client, seq)`, so a retry that lands in the log twice runs once. Without that, retries alone break linearizability on a correct cluster.
+
+Six checks decide whether a run passed. Election safety allows one leader per term, ever. State machine safety requires every node to apply the same entry at each index, restarted nodes included. Leader completeness requires every new leader to hold every entry already applied in an earlier term. Apply order requires each node to apply 1, 2, 3 and so on, with no gap and no repeat. Linearizability is checked on the client history with the Wing and Gong search and Lowe's memoization, in the shape Porcupine uses, split per key. Liveness requires a leader and a completed client operation once faults stop at 10 seconds of virtual time.
+
+Determinism is a rule of the core crate. It has no `HashMap`, no threads and no `Instant::now()`, and all randomness comes from one SplitMix64 forked into independent streams. `clippy.toml` enforces the rule, so `HashMap`, `HashSet`, `Instant`, `SystemTime` or `thread::spawn` in the simulator fails the lint in CI. CI builds the core for `wasm32-unknown-unknown` and checks that the same seed gives a byte-identical JSON trace natively and in WebAssembly. The first time I compared the two, an `as usize` cast was truncating random numbers on wasm32, and the browser crashed a different node than the CLI did for the same seed. Today the check compares 452 traces and 6 sweeps of 300 seeds, and they all agree. The module is 146 KB, or 54 KB gzipped, without wasm-opt. <!-- measured: make determinism and make wasm (no wasm-opt installed), 2026-12-04 -->
+
+Random seeds sample schedules. `musyawarah explore` enumerates them instead, for a cluster small enough to finish. At its default bound it checks every schedule of 3 nodes up to 9 steps, with at most one crash and one client write. Correct Raft passes all 2,951,870 distinct states in about 7 seconds. The explorer finds `skip-log-check` and `forget-vote` within that bound and prints the 9 numbered steps that lead there. `commit-old-term` and `trust-leader-commit` need longer schedules than the bound allows, which is what the random search is for. `stale-read` lives in the simulator's client-facing server layer, which the explorer does not model. <!-- measured: ./target/release/musyawarah explore, and explore --bug NAME for each bug, 2026-12-04 11:40, 6.9 s at load average about 7 -->
+
+The whole thing is about 4,900 lines of Rust outside test modules. The Raft node is 719 of them. The simulator that tries to break it is 1,499. <!-- measured: per file, lines before the first #[cfg(test)] in core/src, cli/src and wasm/src, 2026-12-04 -->
+
+[docs/design.md](docs/design.md) covers all of this in depth. [docs/trace-format.md](docs/trace-format.md) describes the JSON the replay page reads.
+
+## Run it yourself
+
+You need stable Rust. The replay page also needs the `wasm32-unknown-unknown` target, and the determinism check needs Node.
+
+```sh
+make test                         # 94 unit and scenario tests
+make sweep SEEDS=100000           # correct Raft, many seeds
+make sweep BUG=forget-vote        # the same with one bug switched on
+make hunt                         # fails unless every bug is caught within SEEDS seeds
+make rates                        # how often each bug fails, and the odds a sweep misses it
+make wasm && make serve           # replay page on http://localhost:3390
+make determinism                  # native and wasm traces, byte for byte
+make ci                           # what CI runs
+```
+
+<!-- measured: cargo test --release --workspace, 94 passed and 1 ignored, 2026-12-04 -->
+
+The CLI lives at `target/release/musyawarah` after `make cli`.
+
+```
+musyawarah sweep  [--start S] [--seeds N] [--bug NAME] [--jobs J]
+musyawarah replay --seed S [--bug NAME] [--trace FILE] [SHAPE]
+musyawarah hunt   [--seeds N] [--jobs J]
+musyawarah rates  [--start S] [--seeds N] [--jobs J]
+musyawarah shrink [--bug NAME] [--seed S] [--budget N] [--jobs J] [--trace FILE] [SHAPE]
+musyawarah explore [--bug NAME] [--nodes N] [--depth D] [--crashes C] [--drops X] [--proposals P] [--batch B]
+
+SHAPE: [--nodes N] [--clients C] [--keys K] [--fault-until MS] [--end MS]
+bugs:  none, forget-vote, skip-log-check, commit-old-term, trust-leader-commit, stale-read
+```
+
+`replay` exits non-zero when the seed hits a violation, and `--trace` writes the JSON the replay page draws. `shrink --bug none` shrinks a failure of the real implementation, which is what the nightly job does with anything it finds. With clients, the recovery phase between `--fault-until` and `--end` has to be zero or at least 1,000 ms. Anything shorter would fail the liveness check on a correct cluster just for lack of time, so the CLI refuses it.
+
+## What it does not do
+
+There are no snapshots and no log compaction, so `InstallSnapshot` does not exist and logs grow for the whole run. Membership is fixed for a run, with no configuration changes. There is no Pre-Vote or CheckQuorum, so an isolated node keeps raising its term and disrupts the cluster when it returns.
+
+The disk is perfect. A crashed node keeps exactly what `persistent()` returned at that instant, so fsync ordering, torn writes and corruption are not simulated. Clocks never drift. Faults are crash faults only, with no Byzantine behaviour. The node has never talked over a real socket, because the repo has no network transport.
+
+The biggest limit is that the simulator only finds failures its fault model can produce. A clean sweep means no failure in the worlds I know how to build. [docs/design.md](docs/design.md) lists what is not modeled.
+
+## Layout
+
+```
+core/src/raft.rs        one Raft node as a pure state machine
+core/src/sim.rs         virtual cluster, network, fault plan, clients, safety checks
+core/src/linearize.rs   linearizability checker for the client history
+core/src/explore.rs     bounded exhaustive explorer
+core/src/rng.rs         SplitMix64, the only source of randomness
+core/src/trace.rs       JSON trace for the replay page
+core/src/types.rs       messages, log entries, bug switches, history records
+core/tests/             scenario tests (Figure 8, double votes, stale candidates) and chaos runs
+cli/src/main.rs         sweep, replay, hunt, rates, explore
+cli/src/shrink.rs       shrinking a failing seed to a minimal run
+wasm/src/lib.rs         raw extern "C" exports for the browser, no wasm-bindgen
+web/                    replay page, plain JavaScript
+scripts/                native vs wasm determinism check, nightly runner
+docs/                   design, bugs, article, trace format
+```
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
