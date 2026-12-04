@@ -12,9 +12,12 @@
  * While faults are on, nodes crash and restart from their persisted state,
  * the network delays, reorders, drops, duplicates and partitions messages.
  * Invariants are checked as the run goes (one leader per term, applied
- * entries never diverge), the client history is checked for
- * linearizability at the end, and after `fault_until` the cluster must
- * recover and serve clients again.
+ * entries never diverge, a leader commits only entries of its own term),
+ * the client history is checked for linearizability at the end, and after
+ * `fault_until` the cluster must recover and serve clients again: every op
+ * invoked once it has settled must complete, and in a quiet tail with no new
+ * ops the log must be committed everywhere the leader can reach. Some seeds
+ * keep a minority away through that phase, or crash the leader in the tail.
  */
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -34,6 +37,10 @@ pub struct SimConfig {
     /// Faults (crash, partition, drop, delay spikes) only happen before this.
     pub fault_until: Time,
     /// Then everything heals and the cluster must make progress until `end`.
+    /// With at least `STRICT_RECOVERY` ms in between (the default has 3,000),
+    /// clients go quiet `DRAIN` ms before `end` and the strict liveness
+    /// checks (stuck-op, commit-lag) run; shorter phases only need a leader
+    /// and one completed op.
     pub end: Time,
     pub bugs: Bugs,
     pub record_trace: bool,
@@ -94,11 +101,40 @@ pub enum Violation {
         expected: Index,
         at: Time,
     },
+    /// Figure 8 (§5.4.2): `node`, leader of `term`, moved its commit index
+    /// to `index`, whose entry is from the older `entry_term`.
+    OldTermCommit {
+        node: NodeId,
+        term: Term,
+        index: Index,
+        entry_term: Term,
+        at: Time,
+    },
     NotLinearizable {
         key: u8,
         detail: String,
     },
     NoProgress {
+        at: Time,
+    },
+    /// Strict liveness: client `client` invoked `op` at `invoke`, after the
+    /// cluster had `SETTLE` ms to recover, and it never completed.
+    StuckOp {
+        client: u32,
+        op: Op,
+        invoke: Time,
+        at: Time,
+    },
+    /// Strict liveness: at the end, `node` had committed only up to
+    /// `commit`, short of `needed`. For the leader (`node == leader`),
+    /// `needed` is the last entry it held `LAG_WINDOW` ms before the end;
+    /// for a follower that stopped moving, the leader's commit index then.
+    CommitLag {
+        node: NodeId,
+        commit: Index,
+        leader: NodeId,
+        term: Term,
+        needed: Index,
         at: Time,
     },
 }
@@ -110,8 +146,11 @@ impl Violation {
             Violation::Diverged { .. } => "diverged",
             Violation::LostCommit { .. } => "lost-commit",
             Violation::ApplyOrder { .. } => "apply-order",
+            Violation::OldTermCommit { .. } => "old-term-commit",
             Violation::NotLinearizable { .. } => "not-linearizable",
             Violation::NoProgress { .. } => "no-progress",
+            Violation::StuckOp { .. } => "stuck-op",
+            Violation::CommitLag { .. } => "commit-lag",
         }
     }
 
@@ -137,12 +176,29 @@ impl Violation {
             Violation::ApplyOrder { node, index, expected, at } => {
                 format!("node {node} applied index {index} when index {expected} was next (t={at} ms)")
             }
+            Violation::OldTermCommit { node, term, index, entry_term, at } => format!(
+                "node {node}, leader of term {term}, moved its commit index to {index}, an entry of term \
+                 {entry_term}; a leader may only commit an entry of its own term (t={at} ms)"
+            ),
             Violation::NotLinearizable { key, detail } => {
                 format!("history of key k{key} is not linearizable: {detail}")
             }
             Violation::NoProgress { at } => {
                 format!("no leader or no completed client operation after faults stopped (checked at t={at} ms)")
             }
+            Violation::StuckOp { client, op, invoke, at } => format!(
+                "{} by c{client}, invoked at t={invoke} ms, after the cluster had settled, never completed \
+                 (checked at t={at} ms)",
+                crate::trace::op_text(op)
+            ),
+            Violation::CommitLag { node, commit, leader, term, needed, at } if node == leader => format!(
+                "leader node {leader} of term {term} held index {needed} {LAG_WINDOW} ms before the end of a \
+                 quiet tail but had committed only up to index {commit} (checked at t={at} ms)"
+            ),
+            Violation::CommitLag { node, commit, leader, term, needed, at } => format!(
+                "node {node} stopped at commit index {commit}, short of index {needed} that leader node {leader} \
+                 of term {term} had committed {LAG_WINDOW} ms before the end (checked at t={at} ms)"
+            ),
         }
     }
 
@@ -153,7 +209,10 @@ impl Violation {
             | Violation::Diverged { at, .. }
             | Violation::LostCommit { at, .. }
             | Violation::ApplyOrder { at, .. }
-            | Violation::NoProgress { at } => Some(*at),
+            | Violation::OldTermCommit { at, .. }
+            | Violation::NoProgress { at }
+            | Violation::StuckOp { at, .. }
+            | Violation::CommitLag { at, .. } => Some(*at),
             Violation::NotLinearizable { .. } => None,
         }
     }
@@ -199,6 +258,51 @@ const NO_LEADER_BACKOFF: (Time, Time) = (20, 40);
 const CLIENT_TIMEOUT: Time = 300;
 /// Timeouts on one op before the client gives up and records it as Unknown.
 const MAX_TIMEOUTS: u32 = 5;
+
+/*
+ * The quiet phase, after `fault_until`. The cluster first gets SETTLE ms to
+ * elect a leader and let clients find it; every op invoked after that must
+ * complete. Clients stop invoking new ops DRAIN ms before `end`, and by
+ * `end` the leader must have committed what it held LAG_WINDOW ms earlier,
+ * with every node it can reach caught up or still catching up (see
+ * `check_drained`). Both checks only run when the recovery phase has room
+ * for them (STRICT_RECOVERY); shorter ones keep the plain no-progress check.
+ */
+const SETTLE: Time = 1_000;
+const DRAIN: Time = 1_500;
+/// The end-of-run commit check looks back this far (see `check_drained`).
+const LAG_WINDOW: Time = 300;
+const STRICT_RECOVERY: Time = SETTLE + DRAIN + 500;
+/// Share of seeds that keep a minority down through the quiet phase.
+const HOLD_CHANCE: f64 = 0.3;
+/*
+ * Share of the other seeds (3 nodes or more) whose leader crashes just after
+ * the clients stop, within TAIL_CRASH_JITTER ms, and is restarted at once.
+ * Whoever leads next may hold entries it does not know are committed, and no
+ * client proposal is coming to carry them: only its own no-op can. The node
+ * comes back so that the whole cluster votes; with only a bare majority left
+ * every voter must pick the same candidate, and split votes can then run
+ * past the end of the run.
+ */
+const TAIL_CRASH_CHANCE: f64 = 0.3;
+const TAIL_CRASH_JITTER: Time = 100;
+/*
+ * Seed of the quiet-phase stream. It is derived from the seed on its own,
+ * not forked from the root, so adding it left every older stream (faults,
+ * network, nodes, clients) exactly as it was.
+ */
+const QUIET_STREAM: u64 = 0x7175_6965_7470_6861; // "quietpha"
+
+/// How the quiet phase is made harder on this seed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// Every node comes back; the whole cluster recovers.
+    Nothing,
+    /// A minority of followers stays crashed until the end.
+    Crashed,
+    /// A minority of followers stays partitioned away until the end.
+    Isolated,
+}
 
 /// How hostile this seed's world is. Drawn once per run, so a sweep covers
 /// calm seeds (mostly testing the happy path) as well as brutal ones.
@@ -397,12 +501,18 @@ enum Event {
     ClientWake {
         client: u32,
     },
+    /*
+     * `attempt` restarts at 1 for every op, so it takes `seq` as well to
+     * tell a live timer from one left over by an op that already finished.
+     */
     ClientTimeout {
         client: u32,
+        seq: u64,
         attempt: u32,
     },
     ClientResend {
         client: u32,
+        seq: u64,
         attempt: u32,
     },
     Crash,
@@ -412,6 +522,10 @@ enum Event {
     Partition,
     Heal,
     FaultsEnd,
+    /// Just after the clients stop: the leader crashes, back a moment later.
+    TailCrash,
+    /// LAG_WINDOW ms before the end: note what each node holds and committed.
+    Checkpoint,
 }
 
 /// Where in a step a buggified node dies.
@@ -695,6 +809,9 @@ struct Network {
     partition: Option<Vec<u8>>,
 }
 
+/// Per node, `(commit index, last index)` if it is up.
+type Commits = Vec<Option<(Index, Index)>>;
+
 struct Sim<'a> {
     cfg: &'a SimConfig,
     now: Time,
@@ -715,6 +832,17 @@ struct Sim<'a> {
     applied: Vec<Option<FirstApply>>,
     history: Vec<OpRecord>,
     ok_after_faults: bool,
+    /// Separate stream for the quiet phase (QUIET_STREAM).
+    quiet_rng: Rng,
+    hold: Hold,
+    /// Nodes kept crashed through the quiet phase; restarts skip them.
+    held_down: Vec<NodeId>,
+    /// The quiet phase's partition is in place; leftover heals skip it.
+    held_apart: bool,
+    tail_crash: bool,
+    /// Taken at the Checkpoint event: per node, `(commit index, last index)`
+    /// if it was up, and the newest leader as `(term, id)`.
+    checkpoint: Option<(Commits, Option<(Term, NodeId)>)>,
     stats: Stats,
     violation: Option<Violation>,
     trace: Option<Trace>,
@@ -753,6 +881,14 @@ impl<'a> Sim<'a> {
             })
             .collect();
 
+        let mut quiet_rng = Rng::new(cfg.seed ^ QUIET_STREAM);
+        let hold = match (quiet_rng.chance(HOLD_CHANCE), quiet_rng.chance(0.5)) {
+            (false, _) => Hold::Nothing,
+            (true, false) => Hold::Crashed,
+            (true, true) => Hold::Isolated,
+        };
+        let tail_crash = quiet_rng.chance(TAIL_CRASH_CHANCE) && hold == Hold::Nothing && cfg.nodes >= 3;
+
         Sim {
             cfg,
             now: 0,
@@ -777,6 +913,12 @@ impl<'a> Sim<'a> {
             applied: Vec::new(),
             history: Vec::new(),
             ok_after_faults: false,
+            quiet_rng,
+            hold,
+            held_down: Vec::new(),
+            held_apart: false,
+            tail_crash,
+            checkpoint: None,
             stats: Stats::default(),
             violation: None,
             trace: cfg.record_trace.then(Trace::new),
@@ -814,6 +956,14 @@ impl<'a> Sim<'a> {
             self.schedule(at, Event::Partition);
         }
         self.schedule(self.cfg.fault_until, Event::FaultsEnd);
+        // Drawn from the quiet stream; the checkpoint itself changes nothing.
+        if let Some(drain) = self.drain_from() {
+            if self.tail_crash {
+                let at = drain + self.quiet_rng.range(0, TAIL_CRASH_JITTER);
+                self.schedule(at, Event::TailCrash);
+            }
+            self.schedule(self.cfg.end - LAG_WINDOW, Event::Checkpoint);
+        }
 
         while let Some((at, event)) = self.queue.pop() {
             if at > self.cfg.end {
@@ -833,9 +983,9 @@ impl<'a> Sim<'a> {
             Event::Deliver { id, packet } => self.deliver(id, packet),
             Event::Timer { node, generation } => self.on_timer(node, generation),
             Event::ClientWake { client } => self.client_wake(client),
-            Event::ClientTimeout { client, attempt } => self.client_timeout(client, attempt),
-            Event::ClientResend { client, attempt } => {
-                if self.client(client).op.as_ref().is_some_and(|op| op.attempt == attempt) {
+            Event::ClientTimeout { client, seq, attempt } => self.client_timeout(client, seq, attempt),
+            Event::ClientResend { client, seq, attempt } => {
+                if self.timer_is_current(client, seq, attempt) {
                     self.send_request(client);
                 }
             }
@@ -844,6 +994,14 @@ impl<'a> Sim<'a> {
             Event::Partition => self.on_partition(),
             Event::Heal => self.on_heal(),
             Event::FaultsEnd => self.on_faults_end(),
+            Event::TailCrash => {
+                if let Some((_, leader)) = self.newest_leader() {
+                    self.crash(leader);
+                    let back = self.now + self.quiet_rng.range(QUICK_RESTART.0, QUICK_RESTART.1);
+                    self.schedule(back, Event::Restart { node: leader });
+                }
+            }
+            Event::Checkpoint => self.checkpoint = Some((self.commits(), self.newest_leader())),
         }
     }
 
@@ -871,7 +1029,7 @@ impl<'a> Sim<'a> {
 
     /// Brings a crashed node back from its disk; no-op if it is already up.
     fn restart(&mut self, id: NodeId) {
-        if self.is_up(id) {
+        if self.is_up(id) || self.held_down.contains(&id) {
             return;
         }
         if let Some(trace) = &mut self.trace {
@@ -1014,7 +1172,28 @@ impl<'a> Sim<'a> {
         let role_changed = slot.seen_role != Some((role, term));
         slot.seen_role = Some((role, term));
         let commit_changed = slot.seen_commit != commit;
+        let commit_rose = commit > slot.seen_commit;
         slot.seen_commit = commit;
+
+        /*
+         * Figure 8 (§5.4.2): a leader commits only by counting replicas of an
+         * entry of its own term; older entries commit underneath it. A node
+         * that is leader after this step and has a higher commit index than
+         * before it got there through that count: a leader refuses
+         * AppendEntries, so it never learns a commit index from anyone else,
+         * and a follower or candidate that turns leader within one step
+         * does so in become_leader, which counts too. A restart starts at
+         * commit 0, so it never looks like a rise.
+         */
+        if role == Role::Leader && commit_rose {
+            let entry_term = node.log().get(commit as usize - 1).map_or(0, |e| e.term);
+            if entry_term != term {
+                let v = Violation::OldTermCommit { node: id, term, index: commit, entry_term, at: now };
+                if self.violation.is_none() {
+                    self.violation = Some(v);
+                }
+            }
+        }
 
         if let Some(trace) = &mut self.trace {
             if role_changed {
@@ -1272,12 +1451,16 @@ impl<'a> Sim<'a> {
             }
         }
         let minority = self.fault_rng.range(1, (n / 2) as u64) as usize;
-        let mut a = order[..minority].to_vec();
-        let mut b = order[minority..].to_vec();
+        self.split(order[..minority].to_vec(), order[minority..].to_vec());
+        let heal = self.now + self.fault_rng.range(PARTITION_LASTS.0, PARTITION_LASTS.1);
+        self.schedule(heal, Event::Heal);
+    }
+
+    /// Cuts the network between groups `a` and `b`; clients still reach both.
+    fn split(&mut self, mut a: Vec<NodeId>, mut b: Vec<NodeId>) {
         a.sort_unstable();
         b.sort_unstable();
-
-        let mut side = vec![0u8; n + 1];
+        let mut side = vec![0u8; self.cfg.nodes as usize + 1];
         for &id in &b {
             side[id as usize] = 1;
         }
@@ -1286,12 +1469,11 @@ impl<'a> Sim<'a> {
         if let Some(trace) = &mut self.trace {
             trace.partition(self.now, &[a, b]);
         }
-        let heal = self.now + self.fault_rng.range(PARTITION_LASTS.0, PARTITION_LASTS.1);
-        self.schedule(heal, Event::Heal);
     }
 
     fn on_heal(&mut self) {
-        if self.net.partition.take().is_none() {
+        // A heal scheduled during faults must not end the quiet phase's split.
+        if self.held_apart || self.net.partition.take().is_none() {
             return;
         }
         if let Some(trace) = &mut self.trace {
@@ -1310,9 +1492,61 @@ impl<'a> Sim<'a> {
         self.net.dup = 0.0;
         self.net.spike = 0.0;
         self.net.vote_lag = 0.0;
+        let held = self.pick_held();
+        if self.hold == Hold::Crashed {
+            for &id in &held {
+                self.crash(id);
+            }
+            self.held_down = held.clone();
+        }
         for id in self.peers.clone() {
             self.restart(id);
         }
+        if self.hold == Hold::Isolated && !held.is_empty() {
+            let rest = self.peers.iter().copied().filter(|id| !held.contains(id)).collect();
+            self.split(held, rest);
+            self.held_apart = true;
+        }
+    }
+
+    /*
+     * The nodes this seed keeps away from the quiet phase: as many as the
+     * cluster can lose and still have a majority, so whatever progress it
+     * makes comes from a bare majority. A quorum rule that asks for one node
+     * too many, or a leader that forgets to count itself, stalls here and
+     * nowhere else.
+     *
+     * The ones held away are the least up-to-date logs (ties broken at
+     * random). A bare majority commits only when every member acks, so a
+     * member that fell hundreds of entries behind during the faults would
+     * hold the whole cluster up while it catches up, one entry per round
+     * trip on small-batch seeds: two seconds and more of a correct cluster
+     * serving nobody, which is slow, not stuck. Only followers are held:
+     * a leader cut off would keep leading its side forever (there is no
+     * CheckQuorum), and so would a candidate, which can still win with
+     * votes already in flight when the cut comes, while the clients that
+     * follow redirects to it never get through. The tail crash is where a
+     * leader goes down in the quiet phase.
+     */
+    fn pick_held(&mut self) -> Vec<NodeId> {
+        let k = (self.cfg.nodes as usize).saturating_sub(1) / 2;
+        if self.hold == Hold::Nothing || k == 0 {
+            return Vec::new();
+        }
+        let follower = |s: &Slot| s.node.as_ref().is_none_or(|n| n.role() == Role::Follower);
+        let mut pool: Vec<NodeId> = self.slots.iter().filter(|s| follower(s)).map(|s| s.id).collect();
+        for i in (1..pool.len()).rev() {
+            let j = self.quiet_rng.range(0, i as u64) as usize;
+            pool.swap(i, j);
+        }
+        let freshness = |slot: &Slot| {
+            let log = slot.node.as_ref().map_or(slot.disk.log.as_slice(), |n| n.log());
+            (log.last().map_or(0, |e| e.term), log.len())
+        };
+        pool.sort_by_key(|&id| freshness(&self.slots[id as usize - 1]));
+        let mut held: Vec<NodeId> = pool.into_iter().take(k).collect();
+        held.sort_unstable();
+        held
     }
 
     /* ----- clients ----- */
@@ -1326,6 +1560,20 @@ impl<'a> Sim<'a> {
         if n < 2 {
             return 1;
         }
+        /*
+         * In the quiet phase a minority may be down for good, and a client
+         * picking at random can bounce between dead nodes until it gives
+         * up, which the stuck-op check would blame on the cluster. Going
+         * round the cluster in order reaches a live node within a minority
+         * plus one tries. While faults are on, nothing judges how fast a
+         * client gets through, and the random pick spreads requests over
+         * more nodes: deposed leaders, stale followers, nodes that just
+         * restarted. That is where stale reads and redirect loops show, so
+         * it stays random there.
+         */
+        if self.quiet() {
+            return not % self.cfg.nodes + 1;
+        }
         let k = self.client(client).rng.range(1, n - 1) as NodeId;
         if k >= not {
             k + 1
@@ -1338,6 +1586,10 @@ impl<'a> Sim<'a> {
         let now = self.now;
         let keys = self.cfg.keys.max(1) as u64;
         let record = self.history.len();
+        // The last DRAIN ms belong to the ops already in flight.
+        if self.drain_from().is_some_and(|t| now >= t) {
+            return;
+        }
         let c = self.client(id);
         if c.op.is_some() {
             return;
@@ -1365,17 +1617,33 @@ impl<'a> Sim<'a> {
         op.attempt += 1;
         op.target = to;
         let (attempt, cmd) = (op.attempt, op.cmd.clone());
-        self.schedule(now + CLIENT_TIMEOUT, Event::ClientTimeout { client: id, attempt });
+        self.schedule(now + CLIENT_TIMEOUT, Event::ClientTimeout { client: id, seq: cmd.seq, attempt });
         self.send(Packet::Request { client: id, to, attempt, cmd });
     }
 
-    fn client_timeout(&mut self, id: u32, attempt: u32) {
+    /*
+     * Whether a client timer belongs to the attempt still in flight. Matching
+     * on the attempt number alone (as the simulator once did) let a timer
+     * from an op that had already finished fire on the next op at the same
+     * attempt, setting off spurious retries and give-ups.
+     */
+    fn timer_is_current(&self, id: u32, seq: u64, attempt: u32) -> bool {
+        self.clients[id as usize - 1].op.as_ref().is_some_and(|op| op.cmd.seq == seq && op.attempt == attempt)
+    }
+
+    /// Inside the strict quiet phase: the cluster has had SETTLE ms, and
+    /// every op invoked from now on must complete.
+    fn quiet(&self) -> bool {
+        self.drain_from().is_some() && self.now >= self.cfg.fault_until + SETTLE
+    }
+
+    fn client_timeout(&mut self, id: u32, seq: u64, attempt: u32) {
         let now = self.now;
-        let c = self.client(id);
-        let Some(op) = c.op.as_mut() else { return };
-        if op.attempt != attempt {
+        if !self.timer_is_current(id, seq, attempt) {
             return;
         }
+        let c = self.client(id);
+        let Some(op) = c.op.as_mut() else { return };
         op.timeouts += 1;
         let target = op.target;
         if op.timeouts > MAX_TIMEOUTS {
@@ -1428,11 +1696,12 @@ impl<'a> Sim<'a> {
             }
             Reply::NotLeader(None) => {
                 let attempt = op.attempt;
+                let seq = op.cmd.seq;
                 let next = self.other_node(id, from);
                 let c = self.client(id);
                 c.leader = next;
                 let at = now + c.rng.range(NO_LEADER_BACKOFF.0, NO_LEADER_BACKOFF.1);
-                self.schedule(at, Event::ClientResend { client: id, attempt });
+                self.schedule(at, Event::ClientResend { client: id, seq, attempt });
             }
         }
     }
@@ -1450,6 +1719,74 @@ impl<'a> Sim<'a> {
     }
 
     /* ----- end of run ----- */
+
+    /// When clients stop invoking new ops; `None` when the recovery phase is
+    /// too short for the strict liveness checks.
+    fn drain_from(&self) -> Option<Time> {
+        let cfg = self.cfg;
+        (cfg.end >= cfg.fault_until.saturating_add(STRICT_RECOVERY)).then(|| cfg.end - DRAIN)
+    }
+
+    fn commits(&self) -> Commits {
+        self.slots.iter().map(|s| s.node.as_ref().map(|n| (n.commit_index(), n.log().len() as Index))).collect()
+    }
+
+    /// The leader of the highest term, as `(term, id)`. Any older leader
+    /// still standing is cut off from it and will step down when it hears.
+    fn newest_leader(&self) -> Option<(Term, NodeId)> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.node.as_ref().filter(|n| n.role() == Role::Leader).map(|n| (n.term(), s.id)))
+            .max()
+    }
+
+    /*
+     * Strict liveness, once the run is over. Every op invoked after the
+     * cluster had SETTLE ms to recover must have completed: with a majority
+     * up and connected, a correct cluster answers within a few round trips,
+     * so an op still open when the run ends is stuck.
+     *
+     * Then the log. Clients stopped invoking ops DRAIN ms before the end, so
+     * by the Checkpoint (LAG_WINDOW ms before the end) the leader had little
+     * left to do: it must have committed every entry it held then. A leader
+     * that leaves its newest entry uncommitted until the next proposal comes
+     * along looks healthy while proposals keep coming, and only a quiet tail
+     * shows it. Each node the leader can reach must have caught up to the
+     * leader's commit index at the Checkpoint, or still be climbing towards
+     * it: with one entry per AppendEntries, a follower that fell far behind
+     * during the faults can take the whole tail to catch up, and that is
+     * slow, not stuck.
+     */
+    fn check_drained(&mut self) {
+        let at = self.cfg.end;
+        let settled = self.cfg.fault_until + SETTLE;
+        if let Some(r) = self.history.iter().find(|r| r.invoke >= settled && r.outcome == Outcome::Unknown) {
+            let v = Violation::StuckOp { client: r.client, op: r.op.clone(), invoke: r.invoke, at };
+            self.fail(v);
+            return;
+        }
+        // A leader elected inside the window has entries too fresh to judge.
+        let Some((term, leader)) = self.newest_leader() else { return };
+        let Some((before, Some((term_before, leader_before)))) = &self.checkpoint else { return };
+        if (*term_before, *leader_before) != (term, leader) {
+            return;
+        }
+        let (Some(start), now) = (before[leader as usize - 1], self.commits()) else { return };
+        let side = |id: NodeId| self.net.partition.as_ref().map_or(0, |side| side[id as usize]);
+        let lead_commit = now[leader as usize - 1].map_or(0, |(commit, _)| commit);
+        let lag = if lead_commit < start.1 {
+            Some((leader, lead_commit, start.1))
+        } else {
+            self.peers.iter().filter(|&&id| id != leader && side(id) == side(leader)).find_map(|&id| {
+                let (commit, _) = now[id as usize - 1]?;
+                let climbing = before[id as usize - 1].is_none_or(|(was, _)| commit > was);
+                (commit < start.0 && !climbing).then_some((id, commit, start.0))
+            })
+        };
+        if let Some((node, commit, needed)) = lag {
+            self.fail(Violation::CommitLag { node, commit, leader, term, needed, at });
+        }
+    }
 
     fn finish(mut self) -> SimResult {
         let stopped_early = self.violation.is_some();
@@ -1478,6 +1815,9 @@ impl<'a> Sim<'a> {
             if !served || !has_leader {
                 self.fail(Violation::NoProgress { at: self.cfg.end });
             }
+        }
+        if self.violation.is_none() && self.drain_from().is_some() {
+            self.check_drained();
         }
 
         let trace_json = self.trace.take().map(|mut trace| {
@@ -1662,6 +2002,186 @@ mod tests {
         let cfg = SimConfig { clients: 0, ..SimConfig::new(5, Bugs::none()) };
         let r = run(&cfg);
         assert_eq!(r.violation, None);
+    }
+
+    fn entries(terms: &[Term]) -> Vec<Entry> {
+        terms.iter().map(|&term| Entry { term, cmd: None }).collect()
+    }
+
+    /// Node 1 of 3, restored from disk with `log_terms`, elected leader of
+    /// `disk_term + 1` with node 2's vote. Its no-op sits at the end of the log.
+    fn elected(disk_term: Term, log_terms: &[Term], bugs: Bugs) -> Node {
+        let disk = Persistent { term: disk_term, voted_for: None, log: entries(log_terms) };
+        let mut node = Node::new(1, vec![1, 2, 3], disk, 0, Rng::new(7), bugs);
+        let at = node.next_deadline();
+        node.handle_timer(at);
+        let term = node.term();
+        node.handle_message(at, 2, Message::RequestVoteResp { term, granted: true });
+        assert_eq!(node.role(), Role::Leader);
+        node
+    }
+
+    fn ack(node: &mut Node, from: NodeId, match_index: Index) {
+        let term = node.term();
+        node.handle_message(0, from, Message::AppendEntriesResp { term, success: true, match_index });
+    }
+
+    /*
+     * Figure 8, staged without touching raft.rs: a leader of term 3 whose log
+     * ends [t1, t2, t3 no-op] hears that node 2 holds index 2. Counting that
+     * copy commits a term 2 entry, which the commit-old-term bug does and
+     * correct Raft does not.
+     */
+    #[test]
+    fn a_leader_committing_an_old_term_entry_is_caught() {
+        for (bugs, caught) in [(Bugs::none(), false), (Bugs::from_name("commit-old-term").unwrap(), true)] {
+            let cfg = SimConfig { nodes: 3, ..SimConfig::new(1, bugs) };
+            let mut sim = Sim::new(&cfg);
+            sim.slots[0].node = Some(elected(2, &[1, 2], bugs));
+            sim.observe(1);
+            assert_eq!(sim.violation, None, "electing the leader commits nothing");
+            ack(sim.slots[0].node.as_mut().unwrap(), 2, 2);
+            sim.observe(1);
+            let expected = Violation::OldTermCommit { node: 1, term: 3, index: 2, entry_term: 2, at: 0 };
+            assert_eq!(sim.violation, caught.then_some(expected), "bug={}", bugs.name());
+
+            // The no-op on a majority commits everything underneath, legally.
+            if !caught {
+                ack(sim.slots[0].node.as_mut().unwrap(), 2, 3);
+                sim.observe(1);
+                assert_eq!(sim.slots[0].node.as_ref().unwrap().commit_index(), 3);
+                assert_eq!(sim.violation, None);
+            }
+        }
+    }
+
+    #[test]
+    fn commit_old_term_is_caught_by_the_figure_8_check() {
+        let bugs = Bugs::from_name("commit-old-term").unwrap();
+        let (seed, v) = (0..100)
+            .find_map(|seed| run(&SimConfig::new(seed, bugs)).violation.map(|v| (seed, v)))
+            .expect("commit-old-term caught within 100 seeds");
+        assert_eq!(v.kind(), "old-term-commit", "{}", v.describe());
+        assert!(v.describe().contains("may only commit an entry of its own term"), "{}", v.describe());
+        assert_eq!(run(&SimConfig::new(seed, Bugs::none())).violation, None, "seed {seed} without the bug");
+    }
+
+    /// A Sim at the end of a default (strict) run, with `nodes` placed in
+    /// their slots and the checkpoint taken from them as they are.
+    fn drained(cfg: &SimConfig, nodes: Vec<Node>) -> Sim<'_> {
+        let mut sim = Sim::new(cfg);
+        for node in nodes {
+            let id = node.id();
+            sim.slots[id as usize - 1].node = Some(node);
+        }
+        sim.checkpoint = Some((sim.commits(), sim.newest_leader()));
+        sim
+    }
+
+    #[test]
+    fn a_leader_that_leaves_its_last_entry_uncommitted_is_caught() {
+        let cfg = SimConfig { nodes: 3, ..SimConfig::new(1, Bugs::none()) };
+        // Nobody acked the no-op: the leader holds index 3 and committed 0.
+        let mut sim = drained(&cfg, vec![elected(2, &[1, 2], Bugs::none())]);
+        sim.check_drained();
+        let v = Violation::CommitLag { node: 1, commit: 0, leader: 1, term: 3, needed: 3, at: cfg.end };
+        assert_eq!(sim.violation, Some(v.clone()));
+        assert!(v.describe().starts_with("leader node 1 of term 3 held index 3"), "{}", v.describe());
+    }
+
+    #[test]
+    fn a_follower_that_stops_short_of_the_leader_is_caught_unless_it_climbs() {
+        let cfg = SimConfig { nodes: 3, ..SimConfig::new(1, Bugs::none()) };
+        let mut leader = elected(2, &[1, 2], Bugs::none());
+        ack(&mut leader, 3, 3);
+        assert_eq!(leader.commit_index(), 3);
+        let disk = Persistent { term: 3, voted_for: Some(1), log: entries(&[1, 2, 3]) };
+        let follower = Node::new(2, vec![1, 2, 3], disk, 0, Rng::new(8), Bugs::none());
+
+        let mut sim = drained(&cfg, vec![leader.clone(), follower.clone()]);
+        sim.check_drained();
+        let v = Violation::CommitLag { node: 2, commit: 0, leader: 1, term: 3, needed: 3, at: cfg.end };
+        assert_eq!(sim.violation, Some(v.clone()));
+        assert!(v.describe().starts_with("node 2 stopped at commit index 0, short of index 3"), "{}", v.describe());
+
+        // Down at the checkpoint and back since: still catching up, not stuck.
+        let mut sim = drained(&cfg, vec![leader.clone(), follower.clone()]);
+        if let Some((commits, _)) = sim.checkpoint.as_mut() {
+            commits[1] = None;
+        }
+        sim.check_drained();
+        assert_eq!(sim.violation, None);
+
+        // Cut off from the leader: not its business.
+        let mut sim = drained(&cfg, vec![leader, follower]);
+        sim.net.partition = Some(vec![0, 0, 1, 0]);
+        sim.check_drained();
+        assert_eq!(sim.violation, None);
+    }
+
+    #[test]
+    fn an_op_left_open_after_the_cluster_settled_is_caught() {
+        let cfg = SimConfig::new(1, Bugs::none());
+        let open = |invoke| OpRecord { client: 2, op: Op::Get { key: 1 }, invoke, outcome: Outcome::Unknown };
+        let mut sim = Sim::new(&cfg);
+        sim.history.push(open(cfg.fault_until + SETTLE - 1));
+        sim.check_drained();
+        assert_eq!(sim.violation, None, "invoked while the cluster was still settling");
+
+        sim.history.push(open(cfg.fault_until + SETTLE));
+        sim.check_drained();
+        let v = sim.violation.as_ref().expect("stuck op");
+        assert_eq!(v.kind(), "stuck-op");
+        assert_eq!(
+            v.describe(),
+            "get k1 by c2, invoked at t=11000 ms, after the cluster had settled, never completed (checked at t=13000 ms)"
+        );
+    }
+
+    #[test]
+    fn short_recovery_phases_skip_the_strict_checks() {
+        let cfg = SimConfig { end: 10_000 + STRICT_RECOVERY - 1, ..SimConfig::new(1, Bugs::none()) };
+        assert_eq!(Sim::new(&cfg).drain_from(), None);
+        let cfg = SimConfig::new(1, Bugs::none());
+        assert_eq!(Sim::new(&cfg).drain_from(), Some(cfg.end - DRAIN));
+    }
+
+    #[test]
+    fn clients_go_quiet_before_the_end() {
+        for seed in 0..20 {
+            let cfg = SimConfig::new(seed, Bugs::none());
+            let r = run(&cfg);
+            let last = r.history.iter().map(|o| o.invoke).max().expect("some op");
+            assert!(last < cfg.end - DRAIN, "seed {seed}: op invoked at {last}");
+        }
+    }
+
+    /*
+     * Seeds that keep a minority away through the quiet phase, crashed or
+     * cut off, still pass: a bare majority is enough. Single-node clusters
+     * have no minority to spare and are run whole.
+     */
+    #[test]
+    fn correct_raft_survives_every_cluster_size_and_quiet_phase() {
+        let mut held = [0u32; 3];
+        for nodes in [1, 2, 3, 4, 5] {
+            for seed in 0..120 {
+                let cfg = SimConfig { nodes, ..SimConfig::new(seed, Bugs::none()) };
+                let mut sim = Sim::new(&cfg);
+                sim.run();
+                let hold = sim.hold;
+                let kept = sim.held_down.len() + usize::from(sim.held_apart);
+                let r = sim.finish();
+                if let Some(v) = r.violation {
+                    panic!("{nodes} nodes, seed {seed}: {}", v.describe());
+                }
+                if kept > 0 {
+                    held[hold as usize] += 1;
+                }
+                assert!(nodes > 2 || kept == 0, "{nodes} nodes have no minority to hold");
+            }
+        }
+        assert!(held[Hold::Crashed as usize] > 0 && held[Hold::Isolated as usize] > 0, "{held:?}");
     }
 
     #[test]

@@ -367,6 +367,11 @@ function story(model) {
   } else if (v.kind === 'apply-order') {
     out.text = plainViolation(v.text) + '.';
     out.invariant = 'A node applies its log in order, each index once, starting from 1 after every restart.';
+  } else if (v.kind === 'old-term-commit') {
+    out.from = v.at;
+    out.text = plainViolation(v.text) + '.';
+    out.invariant = 'Figure 8: a leader commits only an entry of its own term by counting copies; ' +
+      'older entries commit underneath it. An old entry stored on a majority can still be overwritten by a later leader.';
   } else if (v.kind === 'not-linearizable') {
     const sr = model.stale;
     if (sr) staleStory(model, sr, out);
@@ -381,6 +386,17 @@ function story(model) {
     out.text = `Faults stopped at ${sec(trace.faultUntil ?? 10000)}. ` +
       `At ${sec(trace.end ?? model.duration)} the cluster still had no leader or no completed client operation.`;
     out.invariant = 'Progress: once the faults stop, the cluster must elect a leader and serve clients again.';
+  } else if (v.kind === 'stuck-op') {
+    out.from = trace.faultUntil != null ? trace.faultUntil : null;
+    const t = plainViolation(v.text);
+    out.text = t.charAt(0).toUpperCase() + t.slice(1) + '.';
+    out.invariant = 'Progress: once the faults stop and the cluster has had a second to settle, ' +
+      'every operation a client sends must complete.';
+  } else if (v.kind === 'commit-lag') {
+    out.from = trace.end != null ? trace.end - 1500 : null;
+    out.text = plainViolation(v.text) + '.';
+    out.invariant = 'Progress: when clients go quiet, the leader commits everything it holds ' +
+      'and every node it can reach catches up.';
   } else {
     out.text = plainViolation(v.text);
   }

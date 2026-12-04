@@ -20,10 +20,34 @@ replay (web/) reads exactly this. Times are virtual milliseconds. Node ids are
 ```
 
 `violation` is `null` or
-`{ "kind": "two-leaders" | "diverged" | "lost-commit" | "apply-order" | "not-linearizable" | "no-progress", "at": 4211, "text": "one-line description" }`
+`{ "kind": "two-leaders" | "diverged" | "lost-commit" | "apply-order" | "old-term-commit" | "not-linearizable" | "no-progress" | "stuck-op" | "commit-lag", "at": 4211, "text": "one-line description" }`
 (`at` may be null for not-linearizable). The text names nodes as `node 3`;
 for `diverged` it names both nodes and both entries, the node that applied
 the conflicting entry first in the sentence.
+
+The kinds, in short:
+
+| kind | what broke |
+|---|---|
+| `two-leaders` | election safety: two nodes led the same term |
+| `diverged` | state machine safety: two nodes applied different entries at one index |
+| `lost-commit` | leader completeness: a new leader lacks an entry committed in an earlier term |
+| `apply-order` | a node applied its log out of order (each incarnation applies 1, 2, 3, ...) |
+| `old-term-commit` | Figure 8 (§5.4.2): a leader moved its commit index onto an entry of an older term |
+| `not-linearizable` | the client history of one key has no linearization |
+| `no-progress` | after faults stopped, no leader at the end or no client op completed |
+| `stuck-op` | an op invoked after the cluster had a second to settle never completed |
+| `commit-lag` | in the quiet tail the leader left an entry it held uncommitted, or a node it can reach stopped short of the leader's commit index |
+
+`stuck-op` and `commit-lag` only exist in runs whose recovery phase
+(`end - faultUntil`) is at least 3,000 ms, as in the default shape.
+In those runs clients stop invoking new ops 1,500 ms before `end`. `at` is
+`end` for `no-progress`, `stuck-op` and `commit-lag`.
+
+After `faultUntil` some seeds keep a minority of followers crashed, or
+partitioned away (a `partition` event at `faultUntil` that never heals),
+until the end. Others crash the leader once just after the clients stop and
+restart it a few ms later. Both show up in `events` like any other fault.
 
 `events` is sorted by `t` (stable, in the order things happened). Kinds:
 

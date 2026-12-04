@@ -5,10 +5,17 @@ START      ?= 0
 BUG        ?= none
 SEED       ?= 42
 JOBS       ?=
+# cluster size for sweep, hunt and rates; 5 is the default shape (the one the replay page loads)
+NODES      ?= 5
+# sizes sweep-shapes runs, each over SEEDS seeds. 1 catches a node that never
+# elects itself alone, 4 a quorum rule that counts half as a majority (split
+# brain), 3 the smallest real majority; 5 alone shows none of these
+SHAPES     ?= 1 3 4 5
 PORT       ?= 3390
-# hunt's seed limit in CI: commit-old-term first fails at seed 647, but only about
-# 1 seed in 2,000 catches it (5 in 10,000, make rates), so a 10,000-seed limit
-# misses it with odds near 1 in 150 whenever the random stream shifts
+# hunt's seed limit in CI. The narrowest bug is forget-vote (first seed 5, about
+# 1 seed in 37, make rates); commit-old-term, once 1 in 2,000, now trips the
+# Figure 8 check on 1 seed in 4. hunt stops at the first catch, so the generous
+# limit costs nothing and keeps the gate stable when the random stream shifts
 CI_HUNT_SEEDS ?= 30000
 
 TARGET_DIR := $(or $(CARGO_TARGET_DIR),target)
@@ -21,8 +28,9 @@ TRACE_OUT  := web/sample-trace.json
 WASM_STRIP ?= symbols
 WASM_OPT_FLAGS ?= -Oz --strip-debug --strip-producers
 JOBS_FLAG  := $(if $(JOBS),--jobs $(JOBS))
+NODES_FLAG := $(if $(filter-out 5,$(NODES)),--nodes $(NODES))
 
-.PHONY: test lint cli sweep hunt rates wasm determinism serve trace ci clean
+.PHONY: test lint cli sweep sweep-shapes hunt rates wasm determinism serve trace ci clean
 
 test:
 	$(CARGO) test --workspace --release
@@ -40,15 +48,22 @@ cli:
 	$(CARGO) build --release -p musyawarah-cli
 
 sweep: cli
-	$(CLI) sweep --start $(START) --seeds $(SEEDS) --bug $(BUG) $(JOBS_FLAG)
+	$(CLI) sweep --start $(START) --seeds $(SEEDS) --bug $(BUG) $(NODES_FLAG) $(JOBS_FLAG)
+
+# the same sweep at every cluster size in SHAPES; stops at the first that fails
+sweep-shapes: cli
+	@set -e; for n in $(SHAPES); do \
+		echo "== $$n nodes"; \
+		$(MAKE) --no-print-directory sweep NODES=$$n; \
+	done
 
 # exits non-zero unless every known bug is caught within SEEDS seeds
 hunt: cli
-	$(CLI) hunt --seeds $(SEEDS) $(JOBS_FLAG)
+	$(CLI) hunt --seeds $(SEEDS) $(NODES_FLAG) $(JOBS_FLAG)
 
 # per-bug detection rate over START..START+SEEDS, and the odds a clean sweep misses it
 rates: cli
-	$(CLI) rates --start $(START) --seeds $(SEEDS) $(JOBS_FLAG)
+	$(CLI) rates --start $(START) --seeds $(SEEDS) $(NODES_FLAG) $(JOBS_FLAG)
 
 wasm:
 	CARGO_PROFILE_RELEASE_STRIP=$(WASM_STRIP) \
@@ -77,7 +92,7 @@ trace: cli
 
 # same gates as .github/workflows/ci.yml
 ci: lint test
-	$(MAKE) sweep SEEDS=10000 BUG=none
+	$(MAKE) sweep-shapes SEEDS=10000 BUG=none
 	$(MAKE) hunt SEEDS=$(CI_HUNT_SEEDS)
 	$(MAKE) determinism
 

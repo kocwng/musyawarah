@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       seeds:
-        description: "seeds per shard (4 shards)"
+        description: "seeds per shard (5 shards: 5, 5, 4, 3 and 1 nodes)"
         default: "500000"
       start:
         description: "first seed (empty: run_number * 2,000,000)"
@@ -32,7 +32,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        # Two shards keep the default 5-node shape (the one the replay page
+        # loads); the others sweep sizes that show bugs 5 nodes cannot: 4
+        # (half is not a majority), 3 (the smallest real majority) and 1 (a
+        # node must elect itself). Seeds are base + offset * SEEDS; a seed
+        # means a different run in each shape, so ranges only need to be
+        # distinct within one shape.
+        include:
+          - { shard: 0, nodes: 5, offset: 0 }
+          - { shard: 1, nodes: 5, offset: 1 }
+          - { shard: 2, nodes: 4, offset: 2 }
+          - { shard: 3, nodes: 3, offset: 3 }
+          - { shard: 4, nodes: 1, offset: 0 }
     steps:
       - uses: actions/checkout@v7
 
@@ -43,15 +54,16 @@ jobs:
 
       - run: make cli
 
-      - name: sweep shard ${{ matrix.shard }}, bug none
+      - name: sweep shard ${{ matrix.shard }}, ${{ matrix.nodes }} nodes, bug none
         env:
           SEEDS: ${{ inputs.seeds || '500000' }}
           START: ${{ inputs.start }}
-          SHARD: ${{ matrix.shard }}
+          OFFSET: ${{ matrix.offset }}
+          NODES: ${{ matrix.nodes }}
         run: |
           base=${START:-$((GITHUB_RUN_NUMBER * BLOCK))}
           echo "run $GITHUB_RUN_NUMBER: block starts at seed $base"
-          scripts/nightly.sh sweep $((base + SHARD * SEEDS)) "$SEEDS"
+          scripts/nightly.sh sweep $((base + OFFSET * SEEDS)) "$SEEDS"
 
       - if: failure()
         uses: actions/upload-artifact@v7

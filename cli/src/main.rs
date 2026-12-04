@@ -4,16 +4,17 @@
 /*
  * musyawarah: command line for the simulator.
  *
- *   musyawarah sweep  [--start S] [--seeds N] [--bug NAME] [--jobs J]
+ *   musyawarah sweep  [--start S] [--seeds N] [--bug NAME] [--jobs J] [SHAPE]
  *   musyawarah replay --seed S [--bug NAME] [--trace FILE] [SHAPE]
- *   musyawarah hunt   [--seeds N] [--jobs J]
- *   musyawarah rates  [--start S] [--seeds N] [--jobs J]
+ *   musyawarah hunt   [--seeds N] [--jobs J] [SHAPE]
+ *   musyawarah rates  [--start S] [--seeds N] [--jobs J] [SHAPE]
  *   musyawarah shrink [--bug NAME] [--seed S] [--budget N] [--jobs J] [--trace FILE] [SHAPE]
  *   musyawarah explore [--bug NAME] [--nodes N] [--depth D] [--crashes C] [--drops X] [--proposals P] [--batch B]
  *
  *   SHAPE: [--nodes N] [--clients C] [--keys K] [--fault-until MS] [--end MS]
  *
- * sweep runs many seeds and reports every failure. replay runs one seed and
+ * sweep runs many seeds and reports every failure; with --nodes it sweeps
+ * another cluster size (1, 3 and 4 catch quorum bugs 5 nodes cannot show). replay runs one seed and
  * explains it (optionally writing the JSON trace for the browser). hunt
  * switches each known Raft bug on in turn and measures how many seeds the
  * simulator needs to catch it. rates sweeps every seed with each bug on and
@@ -32,7 +33,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use musyawarah::explore::{self, ExploreConfig};
-use musyawarah::sim::{self, SimConfig, Stats, Violation};
+use musyawarah::sim::{self, Stats, Violation};
 use musyawarah::{Bugs, Time};
 
 mod shrink;
@@ -56,13 +57,13 @@ struct Args {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  musyawarah sweep  [--start S] [--seeds N] [--bug NAME] [--jobs J]\n  \
+        "usage:\n  musyawarah sweep  [--start S] [--seeds N] [--bug NAME] [--jobs J] [SHAPE]\n  \
          musyawarah replay --seed S [--bug NAME] [--trace FILE] [SHAPE]\n  \
-         musyawarah hunt   [--seeds N] [--jobs J]\n  \
-         musyawarah rates  [--start S] [--seeds N] [--jobs J]\n  \
+         musyawarah hunt   [--seeds N] [--jobs J] [SHAPE]\n  \
+         musyawarah rates  [--start S] [--seeds N] [--jobs J] [SHAPE]\n  \
          musyawarah shrink [--bug NAME] [--seed S] [--budget N] [--jobs J] [--trace FILE] [SHAPE]\n  \
          musyawarah explore [--bug NAME] [--nodes N] [--depth D] [--crashes C] [--drops X] [--proposals P] [--batch B]\n\n\
-         SHAPE (replay, shrink): [--nodes N] [--clients C] [--keys K] [--fault-until MS] [--end MS]\n  \
+         SHAPE: [--nodes N] [--clients C] [--keys K] [--fault-until MS] [--end MS]\n  \
          with clients, the recovery phase (end - fault-until) is 0 or at least {MIN_RECOVERY} ms\n\n\
          bugs: none, {}",
         Bugs::NAMES.join(", ")
@@ -125,7 +126,9 @@ fn parse() -> Option<Args> {
  * must finish in it. Give a correct cluster less than this and it fails
  * `no-progress` for lack of time, not for a bug. With no recovery phase
  * (end == fault_until, which shrink produces) or no clients (only a leader
- * is required then) there is nothing to rule out.
+ * is required then) there is nothing to rule out. The stricter checks
+ * (stuck-op, commit-lag) switch themselves on only from 3,000 ms, the
+ * default, so a phase in between gets the plain check.
  */
 const MIN_RECOVERY: Time = 1_000;
 
@@ -176,7 +179,7 @@ struct SweepReport {
  * scheduling. With `stop_at_first`, workers stop picking new seeds once any
  * failure is found, and the report keeps only the lowest failing seed.
  */
-fn sweep(start: u64, count: u64, bugs: Bugs, jobs: usize, stop_at_first: bool) -> SweepReport {
+fn sweep(start: u64, count: u64, shape: Shape, bugs: Bugs, jobs: usize, stop_at_first: bool) -> SweepReport {
     let next = AtomicU64::new(start);
     let end = start + count;
     let stop = AtomicU64::new(u64::MAX);
@@ -194,7 +197,7 @@ fn sweep(start: u64, count: u64, bugs: Bugs, jobs: usize, stop_at_first: bool) -
                     if seed >= end || seed > stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let result = sim::run(&SimConfig::new(seed, bugs));
+                    let result = sim::run(&shape.config(seed, bugs));
                     checked += 1;
                     add_stats(&mut local, &result.stats);
                     if let Some(violation) = result.violation {
@@ -232,13 +235,14 @@ fn add_stats(into: &mut Stats, s: &Stats) {
 
 fn sweep_cmd(args: &Args) -> ExitCode {
     println!(
-        "sweeping seeds {}..{} with bug={} on {} threads",
+        "sweeping seeds {}..{} with bug={} on {} threads{}",
         args.start,
         args.start + args.seeds,
         args.bug.name(),
-        args.jobs
+        args.jobs,
+        shape_note(args)
     );
-    let r = sweep(args.start, args.seeds, args.bug, args.jobs, false);
+    let r = sweep(args.start, args.seeds, args.shape, args.bug, args.jobs, false);
     let t = &r.totals;
     println!(
         "\n{} seeds in {:.2}s ({:.0} seeds/s, {:.1}M simulated events/s)",
@@ -269,8 +273,33 @@ fn sweep_cmd(args: &Args) -> ExitCode {
     }
     let first = &r.failures[0];
     println!("\nfirst: seed {}: {}", first.seed, first.violation.describe());
-    println!("replay: musyawarah replay --seed {} --bug {}", first.seed, args.bug.name());
+    println!("replay: musyawarah replay --seed {} --bug {}{}", first.seed, args.bug.name(), shape_flags(args));
     ExitCode::FAILURE
+}
+
+/// ", 4 nodes, ..." after a heading when the shape is not the default.
+fn shape_note(args: &Args) -> String {
+    let s = &args.shape;
+    if !args.custom_shape {
+        return String::new();
+    }
+    format!(
+        ", {} nodes, {} clients, {} keys, faults until {} ms, end {} ms",
+        s.nodes, s.clients, s.keys, s.fault_until, s.end
+    )
+}
+
+/// The flags that replay this shape: only those that differ from the default.
+fn shape_flags(args: &Args) -> String {
+    let (s, d) = (&args.shape, Shape::default());
+    let flags: [(&str, u64, u64); 5] = [
+        ("nodes", s.nodes.into(), d.nodes.into()),
+        ("clients", s.clients.into(), d.clients.into()),
+        ("keys", s.keys.into(), d.keys.into()),
+        ("fault-until", s.fault_until, d.fault_until),
+        ("end", s.end, d.end),
+    ];
+    flags.iter().filter(|(_, v, dv)| v != dv).map(|(name, v, _)| format!(" --{name} {v}")).collect()
 }
 
 fn replay_cmd(args: &Args) -> ExitCode {
@@ -311,12 +340,17 @@ fn replay_cmd(args: &Args) -> ExitCode {
 }
 
 fn hunt_cmd(args: &Args) -> ExitCode {
-    println!("how many seeds until each bug is caught (limit {} seeds, {} threads)\n", args.seeds, args.jobs);
+    println!(
+        "how many seeds until each bug is caught (limit {} seeds, {} threads{})\n",
+        args.seeds,
+        args.jobs,
+        shape_note(args)
+    );
     println!("{:<21} {:>10} {:>10}  caught as", "bug", "first seed", "time");
     let mut all_caught = true;
     for name in Bugs::NAMES {
         let bugs = Bugs::from_name(name).expect("known bug name");
-        let r = sweep(0, args.seeds, bugs, args.jobs, true);
+        let r = sweep(0, args.seeds, args.shape, bugs, args.jobs, true);
         match r.failures.first() {
             Some(f) => println!(
                 "{name:<21} {:>10} {:>9.2}s  {:<17} {}",
@@ -348,7 +382,13 @@ const MISS_AT: [(u64, &str); 2] = [(10_000, "10k"), (2_000_000, "2M")];
  * probability (1 - p)^N. Exits non-zero if some bug never fails.
  */
 fn rates_cmd(args: &Args) -> ExitCode {
-    println!("detection rate per bug, seeds {}..{} on {} threads\n", args.start, args.start + args.seeds, args.jobs);
+    println!(
+        "detection rate per bug, seeds {}..{} on {} threads{}\n",
+        args.start,
+        args.start + args.seeds,
+        args.jobs,
+        shape_note(args)
+    );
     let miss_cols: Vec<String> = MISS_AT.iter().map(|(_, label)| format!("miss in {label}")).collect();
     println!(
         "{:<21} {:>15} {:>9} {:>10} {:>12} {:>12} {:>8}",
@@ -357,7 +397,7 @@ fn rates_cmd(args: &Args) -> ExitCode {
     let mut all_caught = true;
     for name in Bugs::NAMES {
         let bugs = Bugs::from_name(name).expect("known bug name");
-        let r = sweep(args.start, args.seeds, bugs, args.jobs, false);
+        let r = sweep(args.start, args.seeds, args.shape, bugs, args.jobs, false);
         let failing = r.failures.len() as u64;
         let p = if r.checked == 0 { 0.0 } else { failing as f64 / r.checked as f64 };
         let first = r.failures.first().map_or("-".to_string(), |f| f.seed.to_string());

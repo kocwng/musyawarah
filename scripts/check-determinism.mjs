@@ -39,11 +39,11 @@ const BUGS = ["none", "forget-vote", "skip-log-check", "commit-old-term", "trust
 // First failing seed per bug in the README's hunt table. Only traced here (no
 // expected verdict): the seeds can move when the simulator's checks change.
 const README_SEEDS = [
-  { seed: 87, bug: "forget-vote" },
-  { seed: 0, bug: "skip-log-check" },
-  { seed: 647, bug: "commit-old-term" },
-  { seed: 4, bug: "trust-leader-commit" },
-  { seed: 4, bug: "stale-read" },
+  { seed: 5, bug: "forget-vote" },
+  { seed: 1, bug: "skip-log-check" },
+  { seed: 0, bug: "commit-old-term" },
+  { seed: 0, bug: "trust-leader-commit" },
+  { seed: 7, bug: "stale-read" },
 ];
 
 function arg(name, fallback) {

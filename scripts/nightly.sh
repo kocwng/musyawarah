@@ -11,13 +11,15 @@ something fails, a report.md fragment plus a trace. issue collects every
 report.md under DIR into one issue body and posts it with gh; DRY_RUN=1 prints
 the body instead.
 
-Environment: MUSYAWARAH (path to the CLI), BUG (default none), JOBS (default:
-all cores), OUT, SHRINK_TIMEOUT (seconds, default 900).
+Environment: MUSYAWARAH (path to the CLI), BUG (default none), NODES (cluster
+size, default 5), JOBS (default: all cores), OUT, SHRINK_TIMEOUT (seconds,
+default 900).
 ABOUT
 set -euo pipefail
 
 MUSYAWARAH=${MUSYAWARAH:-target/release/musyawarah}
 BUG=${BUG:-none}
+NODES=${NODES:-5}
 OUT=${OUT:-nightly-out}
 PAGE=https://kocwng.github.io/musyawarah/
 TITLE="Nightly sweep found a violation"
@@ -28,11 +30,15 @@ summary() { if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat >>"$GITHUB_STEP_SUMMA
 sweep() {
     local start=$1 count=$2 status=0
     local end=$((start + count))
+    # the default shape needs no flag, and only it replays on the page
+    local shape=""
+    [ "$NODES" -eq 5 ] || shape="--nodes $NODES"
     mkdir -p "$OUT"
-    echo "nightly sweep: seeds $start..$end, bug=$BUG"
-    echo "sweep seeds \`$start..$end\`, bug=$BUG" | summary
+    echo "nightly sweep: seeds $start..$end, $NODES nodes, bug=$BUG"
+    echo "sweep seeds \`$start..$end\`, $NODES nodes, bug=$BUG" | summary
 
-    "$MUSYAWARAH" sweep --start "$start" --seeds "$count" --bug "$BUG" ${JOBS:+--jobs "$JOBS"} 2>&1 \
+    # shellcheck disable=SC2086 # $shape is empty or two words, unquoted on purpose
+    "$MUSYAWARAH" sweep --start "$start" --seeds "$count" --bug "$BUG" $shape ${JOBS:+--jobs "$JOBS"} 2>&1 \
         | tee "$OUT/sweep.log" || status=$?
     [ "$status" -eq 0 ] && return 0
 
@@ -46,30 +52,33 @@ sweep() {
     failing=$(grep -m1 ' failing seeds$' "$OUT/sweep.log" | awk '{print $1}')
 
     : <<'NOTE'
-    The sweep runs the default shape, so the failing seed itself always
-    replays on the page (up to seed 2^53 - 1). shrink may land on a different
-    shape, which the page cannot load; that case only goes out as a trace file.
+    A 5-node sweep runs the default shape, so the failing seed itself replays
+    on the page (up to seed 2^53 - 1). Other sizes, and whatever shape shrink
+    lands on, the page cannot load; those only go out as trace files.
 NOTE
     local shrunk
     echo "shrinking seed $seed"
-    if timeout "${SHRINK_TIMEOUT:-900}" "$MUSYAWARAH" shrink --bug "$BUG" --seed "$seed" \
+    # shellcheck disable=SC2086
+    if timeout "${SHRINK_TIMEOUT:-900}" "$MUSYAWARAH" shrink --bug "$BUG" --seed "$seed" $shape \
         --trace "$OUT/shrunk-trace.json" ${JOBS:+--jobs "$JOBS"} >"$OUT/shrink.log" 2>&1; then
         shrunk="\`musyawarah $(grep -m1 '^replay: musyawarah ' "$OUT/shrink.log" | sed 's/^replay: musyawarah //')\`, trace in \`shrunk-trace.json\`"
     else
         shrunk="shrink gave no result for bug=$BUG (see \`shrink.log\`); the full trace is in \`trace.json\`"
-        "$MUSYAWARAH" replay --seed "$seed" --bug "$BUG" --trace "$OUT/trace.json" >"$OUT/replay.log" 2>&1 || true
+        # shellcheck disable=SC2086
+        "$MUSYAWARAH" replay --seed "$seed" --bug "$BUG" $shape --trace "$OUT/trace.json" >"$OUT/replay.log" 2>&1 || true
     fi
     tail -n 20 "$OUT/shrink.log"
 
     local page="seed is past 2^53 - 1, the page cannot load it"
     [ "$seed" -le "$PAGE_MAX_SEED" ] && page="[open seed $seed on the replay page](${PAGE}#seed=$seed&bug=$BUG)"
+    [ -z "$shape" ] || page="the page only loads 5-node runs; the trace is attached"
 
     cat >"$OUT/report.md" <<EOF
-### sweep $start..$end
+### sweep $start..$end, $NODES nodes
 
 - first failing seed: **$seed** (${failing:-?} failing seeds in this range)
 - violation: $what
-- replay: \`musyawarah replay --seed $seed --bug $BUG\`
+- replay: \`musyawarah replay --seed $seed --bug $BUG${shape:+ $shape}\`
 - page: $page
 - shrunk: $shrunk
 EOF
