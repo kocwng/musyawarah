@@ -29,15 +29,19 @@
 <body>
 
 <header class="hero wrap">
+  <div class="lang" role="group" aria-label="Bahasa / Language">
+    <button type="button" data-lang="id" lang="id" aria-pressed="false" title="Bahasa Indonesia">ID</button>
+    <button type="button" data-lang="en" lang="en" aria-pressed="true" title="English">EN</button>
+  </div>
   <h1>Musyawarah</h1>
   <div class="pitch">
-    <p>Raft consensus written from scratch in Rust, tested in a deterministic simulator where every crash, partition and lost message replays exactly from its seed.</p>
+    <p data-i18n="pitch">Raft consensus written from scratch in Rust, tested in a deterministic simulator where every crash, partition and lost message replays exactly from its seed.</p>
     <p class="mode" id="mode-note">Loading the simulator.</p>
   </div>
 </header>
 
 <main>
-  <section class="stage wrap" id="stage" aria-label="Cluster replay">
+  <section class="stage wrap" id="stage" aria-label="Cluster replay" data-i18n-aria="aria.stage">
     <div class="runline">
       <span>seed <b id="run-seed">&ndash;</b></span>
       <span>bug <b id="run-bug">&ndash;</b></span>
@@ -49,11 +53,11 @@
         <button type="button" data-bug="commit-old-term">commit-old-term</button>
         <button type="button" data-bug="trust-leader-commit">trust-leader-commit</button>
         <button type="button" data-bug="stale-read">stale-read</button>
-        <button type="button" class="stop" id="try-stop" hidden>Stop</button>
+        <button type="button" class="stop" id="try-stop" hidden data-i18n="try.stop">Stop</button>
       </span>
     </div>
     <div class="canvas-box">
-      <canvas id="cluster" role="img" aria-label="Cluster replay"></canvas>
+      <canvas id="cluster" role="img" aria-label="Cluster replay" data-i18n-aria="aria.stage"></canvas>
       <div class="violation" id="violation" hidden aria-live="polite">
         <p class="v-head"><span id="v-kind"></span><span class="v-at" id="v-at"></span></p>
         <p class="v-text" id="v-text"></p>
@@ -64,7 +68,7 @@
     </div>
   </section>
 
-  <section class="transport wrap" aria-label="Playback">
+  <section class="transport wrap" aria-label="Playback" data-i18n-aria="aria.playback">
     <div class="transport-row">
       <button id="play" class="play" type="button" aria-label="Play">
         <svg class="i-play" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1 L11 6 L2 11 Z"/></svg>
@@ -72,7 +76,7 @@
         <span class="label">Play</span>
       </button>
       <p class="clock"><span id="now">0.000</span><span class="of"> / <span id="dur">0.000</span> s</span></p>
-      <div class="speed" id="speed" role="group" aria-label="Playback speed, virtual time">
+      <div class="speed" id="speed" role="group" aria-label="Playback speed, virtual time" data-i18n-aria="aria.speed">
         <button type="button" data-speed="0.25">0.25&times;</button>
         <button type="button" data-speed="0.5">0.5&times;</button>
         <button type="button" data-speed="1">1&times;</button>
@@ -82,20 +86,20 @@
       </div>
     </div>
     <div class="track">
-      <canvas id="timeline" tabindex="0" role="slider" aria-label="Timeline" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></canvas>
+      <canvas id="timeline" tabindex="0" role="slider" aria-label="Timeline" data-i18n-aria="aria.timeline" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></canvas>
     </div>
     <ul class="track-key" aria-hidden="true">
-      <li><i class="k-elect"></i>leader elected, with term</li>
-      <li><i class="k-crash"></i>crash</li>
-      <li><i class="k-restart"></i>restart</li>
-      <li><i class="k-part"></i>partition</li>
-      <li><i class="k-viol"></i>violation</li>
+      <li><i class="k-elect"></i><span data-i18n="key.elect">leader elected, with term</span></li>
+      <li><i class="k-crash"></i><span data-i18n="key.crash">crash</span></li>
+      <li><i class="k-restart"></i><span data-i18n="key.restart">restart</span></li>
+      <li><i class="k-part"></i><span data-i18n="key.part">partition</span></li>
+      <li><i class="k-viol"></i><span data-i18n="key.viol">violation</span></li>
     </ul>
   </section>
 
   <section class="work wrap">
     <div class="controls">
-      <h2>Run a seed</h2>
+      <h2 data-i18n="run.h">Run a seed</h2>
       <form id="run-form">
         <div class="fields">
           <label class="field">
@@ -109,22 +113,22 @@
         </div>
         <p class="bug-desc" id="bug-desc"></p>
         <div class="buttons">
-          <button type="submit" class="btn primary">Run</button>
+          <button type="submit" class="btn primary" data-i18n="run.btn">Run</button>
           <button type="button" class="btn" id="sweep">Sweep 1,000 seeds</button>
         </div>
-        <p class="note" id="sweep-note">Sweeping runs the real simulator, so it needs the WebAssembly build. This page is showing recorded samples for now.</p>
+        <p class="note" id="sweep-note" data-i18n="sweep.note">Sweeping runs the real simulator, so it needs the WebAssembly build. This page is showing recorded samples for now.</p>
         <p class="note" id="run-status" aria-live="polite"></p>
       </form>
 
       <div class="sweep-out" id="sweep-out" hidden aria-live="polite">
         <p class="sw-range" id="sw-range"></p>
         <dl class="sw-nums">
-          <div><dd id="sw-checked">0</dd><dt>checked</dt></div>
-          <div id="sw-failed-wrap"><dd id="sw-failed">0</dd><dt>failed</dt></div>
-          <div><dd id="sw-time">0.00</dd><dt>seconds, in this tab</dt></div>
+          <div><dd id="sw-checked">0</dd><dt data-i18n="sw.checked">checked</dt></div>
+          <div id="sw-failed-wrap"><dd id="sw-failed">0</dd><dt data-i18n="sw.failed">failed</dt></div>
+          <div><dd id="sw-time">0.00</dd><dt data-i18n="sw.time">seconds, in this tab</dt></div>
         </dl>
         <div class="sw-first" id="sw-first" hidden>
-          <p>First failure at seed <b id="sw-first-seed"></b>, caught after <span id="sw-first-after"></span> seeds.</p>
+          <p id="sw-first-line"></p>
           <p><span class="sw-kind" id="sw-first-kind"></span> <span id="sw-first-text"></span></p>
           <button type="button" class="btn primary" id="sw-replay">Replay</button>
         </div>
@@ -136,56 +140,56 @@
     </div>
 
     <div class="events">
-      <h2>Events</h2>
-      <ol class="log" id="log" aria-label="Event log"></ol>
+      <h2 data-i18n="events.h">Events</h2>
+      <ol class="log" id="log" aria-label="Event log" data-i18n-aria="aria.log"></ol>
     </div>
   </section>
 
-  <section class="stats wrap" aria-label="Run statistics">
-    <h2>This run</h2>
+  <section class="stats wrap" aria-label="Run statistics" data-i18n-aria="aria.stats">
+    <h2 data-i18n="stats.h">This run</h2>
     <dl id="stats"></dl>
   </section>
 
   <section class="read wrap">
-    <h2>Reading the picture</h2>
+    <h2 data-i18n="read.h">Reading the picture</h2>
     <ul class="legend">
-      <li><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="13" class="fill"/><circle cx="20" cy="20" r="17" class="line thin"/></svg><span><b>Leader.</b> Solid. The number inside every node is its current term.</span></li>
-      <li><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="13" class="line dash"/></svg><span><b>Candidate.</b> Dashed ring, asking for votes.</span></li>
-      <li><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="13" class="line"/></svg><span><b>Follower.</b> Plain ring.</span></li>
-      <li><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M33 20 A13 13 0 0 1 14 31.5" class="line mute"/><path d="M10 13 A13 13 0 0 1 30 10" class="line mute"/><path d="M13 27 L27 13" class="line mute"/></svg><span><b>Crashed.</b> Broken ring. Comes back with only what it wrote to disk.</span></li>
-      <li><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="9" cy="20" r="3.5" class="fill"/><circle cx="20" cy="20" r="3.5" class="line bg"/><rect x="28" y="17" width="6" height="6" class="fill"/></svg><span><b>Messages.</b> Dot: AppendEntries. Open dot: RequestVote. Square: client request.</span></li>
-      <li><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="12" cy="20" r="3.5" class="fill mute"/><circle cx="22" cy="20" r="3.5" class="fill mute" opacity=".45"/><circle cx="31" cy="20" r="3.5" class="fill mute" opacity=".15"/></svg><span><b>Dropped.</b> Grey, fades out halfway. It never arrives.</span></li>
-      <li><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M4 20 H14 M26 20 H36" class="line mute dot"/><path d="M17 14 V26 M23 14 V26" class="line"/></svg><span><b>Partition.</b> A cut edge. Nothing crosses it until the network heals.</span></li>
-      <li><svg viewBox="0 0 40 40" aria-hidden="true"><rect x="3" y="15" width="7" height="10" class="fill"/><rect x="12" y="15" width="7" height="10" class="fill mute"/><rect x="21.5" y="15.5" width="6" height="9" class="line mute"/><rect x="30.5" y="15.5" width="6" height="9" class="line mute"/></svg><span><b>Logs.</b> One block per entry, lined up by index. Solid is committed, outline is not yet. Shade flips with the term.</span></li>
+      <li><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="13" class="fill"/><circle cx="20" cy="20" r="17" class="line thin"/></svg><span data-i18n="legend.leader"><b>Leader.</b> Solid. The number inside every node is its current term.</span></li>
+      <li><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="13" class="line dash"/></svg><span data-i18n="legend.candidate"><b>Candidate.</b> Dashed ring, asking for votes.</span></li>
+      <li><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="13" class="line"/></svg><span data-i18n="legend.follower"><b>Follower.</b> Plain ring.</span></li>
+      <li><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M33 20 A13 13 0 0 1 14 31.5" class="line mute"/><path d="M10 13 A13 13 0 0 1 30 10" class="line mute"/><path d="M13 27 L27 13" class="line mute"/></svg><span data-i18n="legend.crashed"><b>Crashed.</b> Broken ring. Comes back with only what it wrote to disk.</span></li>
+      <li><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="9" cy="20" r="3.5" class="fill"/><circle cx="20" cy="20" r="3.5" class="line bg"/><rect x="28" y="17" width="6" height="6" class="fill"/></svg><span data-i18n="legend.messages"><b>Messages.</b> Dot: AppendEntries. Open dot: RequestVote. Square: client request.</span></li>
+      <li><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="12" cy="20" r="3.5" class="fill mute"/><circle cx="22" cy="20" r="3.5" class="fill mute" opacity=".45"/><circle cx="31" cy="20" r="3.5" class="fill mute" opacity=".15"/></svg><span data-i18n="legend.dropped"><b>Dropped.</b> Grey, fades out halfway. It never arrives.</span></li>
+      <li><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M4 20 H14 M26 20 H36" class="line mute dot"/><path d="M17 14 V26 M23 14 V26" class="line"/></svg><span data-i18n="legend.partition"><b>Partition.</b> A cut edge. Nothing crosses it until the network heals.</span></li>
+      <li><svg viewBox="0 0 40 40" aria-hidden="true"><rect x="3" y="15" width="7" height="10" class="fill"/><rect x="12" y="15" width="7" height="10" class="fill mute"/><rect x="21.5" y="15.5" width="6" height="9" class="line mute"/><rect x="30.5" y="15.5" width="6" height="9" class="line mute"/></svg><span data-i18n="legend.logs"><b>Logs.</b> One block per entry, lined up by index. Solid is committed, outline is not yet. Shade flips with the term.</span></li>
     </ul>
   </section>
 
   <section class="about wrap">
     <div class="col">
-      <h2>How it is tested</h2>
-      <p>The nodes never touch a real clock or socket. One seed drives the random number generator that picks every message delay, drop, crash and partition, and the cluster runs in virtual time. Same seed, same run, every time. So a failure is never a flaky test: you can watch it here, fix it, and run that exact seed again.</p>
-      <p>Four checks decide whether a run passed. The first two run after every step, the last two over the whole run.</p>
+      <h2 data-i18n="tested.h">How it is tested</h2>
+      <p data-i18n="tested.p1">The nodes never touch a real clock or socket. One seed drives the random number generator that picks every message delay, drop, crash and partition, and the cluster runs in virtual time. Same seed, same run, every time. So a failure is never a flaky test: you can watch it here, fix it, and run that exact seed again.</p>
+      <p data-i18n="tested.p2">Four checks decide whether a run passed. The first two run after every step, the last two over the whole run.</p>
       <ol class="invariants">
-        <li><b>Election safety.</b> At most one leader per term, ever.</li>
-        <li><b>State machine safety.</b> No two nodes apply different entries at the same index, restarted nodes included.</li>
-        <li><b>Linearizability.</b> The client history fits one sequential order that respects real time.</li>
-        <li><b>Progress.</b> Faults stop at 10 s. By 13 s there must be a leader, and a client operation must have completed since.</li>
+        <li data-i18n="inv.1"><b>Election safety.</b> At most one leader per term, ever.</li>
+        <li data-i18n="inv.2"><b>State machine safety.</b> No two nodes apply different entries at the same index, restarted nodes included.</li>
+        <li data-i18n="inv.3"><b>Linearizability.</b> The client history fits one sequential order that respects real time.</li>
+        <li data-i18n="inv.4"><b>Progress.</b> Faults stop at 10 s. By 13 s there must be a leader, and a client operation must have completed since.</li>
       </ol>
     </div>
     <div class="col">
-      <h2>Five bugs, on purpose</h2>
-      <p>Each one is a mistake real Raft implementations have made, switched on by a flag. Pick one above and sweep 1,000 seeds to see how often the simulator finds a schedule that breaks an invariant.</p>
+      <h2 data-i18n="bugs.h">Five bugs, on purpose</h2>
+      <p data-i18n="bugs.p">Each one is a mistake real Raft implementations have made, switched on by a flag. Pick one above and sweep 1,000 seeds to see how often the simulator finds a schedule that breaks an invariant.</p>
       <dl class="bugs">
-        <dt>forget-vote</dt><dd>The vote is not written to disk. After a crash, a node can vote again in the same term.</dd>
-        <dt>skip-log-check</dt><dd>Votes are granted without checking that the candidate's log is at least as up to date (§5.4.1).</dd>
-        <dt>commit-old-term</dt><dd>A leader commits an entry from an earlier term just by counting replicas. The Figure 8 bug (§5.4.2).</dd>
-        <dt>trust-leader-commit</dt><dd>A follower moves its commit index to the leader's, even past entries the leader never checked against its log.</dd>
-        <dt>stale-read</dt><dd>A leader serves reads from its own state machine without confirming it still leads, so a deposed leader keeps returning old values (§8).</dd>
+        <dt>forget-vote</dt><dd data-i18n="bug.long.forget-vote">The vote is not written to disk. After a crash, a node can vote again in the same term.</dd>
+        <dt>skip-log-check</dt><dd data-i18n="bug.long.skip-log-check">Votes are granted without checking that the candidate's log is at least as up to date (§5.4.1).</dd>
+        <dt>commit-old-term</dt><dd data-i18n="bug.long.commit-old-term">A leader commits an entry from an earlier term just by counting replicas. The Figure 8 bug (§5.4.2).</dd>
+        <dt>trust-leader-commit</dt><dd data-i18n="bug.long.trust-leader-commit">A follower moves its commit index to the leader's, even past entries the leader never checked against its log.</dd>
+        <dt>stale-read</dt><dd data-i18n="bug.long.stale-read">A leader serves reads from its own state machine without confirming it still leads, so a deposed leader keeps returning old values (§8).</dd>
       </dl>
     </div>
     <div class="col name">
-      <h2>The name</h2>
-      <p>Musyawarah is the Indonesian way of deciding together: people deliberate until everyone can agree, and that agreement is called mufakat. Raft does the same between machines. A group of equals settles on one ordered log, even when some members crash or can't hear each other.</p>
+      <h2 data-i18n="name.h">The name</h2>
+      <p data-i18n="name.p">Musyawarah is the Indonesian way of deciding together: people deliberate until everyone can agree, and that agreement is called mufakat. Raft does the same between machines. A group of equals settles on one ordered log, even when some members crash or can't hear each other.</p>
     </div>
   </section>
 </main>
@@ -193,7 +197,7 @@
 <footer class="wrap">
   <div class="foot">
   <p>Ida Kusumawati &middot; <a href="https://github.com/kocwng">github.com/kocwng</a></p>
-  <p>Rust core, compiled to WebAssembly. No framework.</p>
+  <p data-i18n="foot.tech">Rust core, compiled to WebAssembly. No framework.</p>
   </div>
 </footer>
 

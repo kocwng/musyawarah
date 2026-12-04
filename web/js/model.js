@@ -7,6 +7,10 @@
  * just keeps applying events to the same state object.
  */
 
+import { t, fmtSec, plainViolation, violationText } from './i18n.js';
+
+export { plainViolation };
+
 export const SNAP = 100;
 
 function initState(trace) {
@@ -97,26 +101,20 @@ function upper(arr, t, key) {
   return lo;
 }
 
-/* Simulator wording to page wording: "node 3" reads as n3, and the time
-   suffix is dropped because the page shows the time next to it. */
-export function plainViolation(text) {
-  return String(text || '')
-    .replace(/\s*\((?:checked at )?t=\d+ ms\)/, '')
-    .replace(/\bnode (\d+)/g, 'n$1');
-}
-
 const fmtGroups = (groups) => groups.map((g) => '{' + g.join(',') + '}').join(' | ');
 
-/* Plain-words line for the event log, or null if the event is noise. */
+/* Plain-words line for the event log, or null if the event is noise. The
+   line keeps a message key and its params, not text, so the log follows a
+   language switch without rebuilding the model. */
 function describe(ev, s) {
   switch (ev.k) {
     case 'role': {
       if (ev.t === 0) return null;
       const n = s.nodes[ev.n];
-      if (ev.role === 'leader') return { text: `n${ev.n} becomes leader, term ${ev.term}`, cls: 'leader' };
-      if (ev.role === 'candidate') return { text: `n${ev.n} times out and asks for votes, term ${ev.term}` };
+      if (ev.role === 'leader') return { msg: ['ev.leader', { n: ev.n, term: ev.term }], cls: 'leader' };
+      if (ev.role === 'candidate') return { msg: ['ev.candidate', { n: ev.n, term: ev.term }] };
       if (n && (n.role === 'leader' || n.role === 'candidate') && !n.crashed) {
-        return { text: `n${ev.n} steps down to follower, term ${ev.term}` };
+        return { msg: ['ev.stepDown', { n: ev.n, term: ev.term }] };
       }
       return null;
     }
@@ -125,35 +123,35 @@ function describe(ev, s) {
       const keep = ev.from - 1;
       if (n && keep < n.log.length) {
         const lost = n.log.length - keep;
-        return { text: `n${ev.n} discards ${lost} conflicting entr${lost === 1 ? 'y' : 'ies'} after index ${keep}` };
+        return { msg: ['ev.discard', { n: ev.n, count: lost, keep }] };
       }
       return null;
     }
     case 'commit':
-      if (ev.index > s.maxCommit) return { text: `entries up to ${ev.index} committed (n${ev.n})`, cls: 'minor' };
+      if (ev.index > s.maxCommit) return { msg: ['ev.commit', { index: ev.index, n: ev.n }], cls: 'minor' };
       return null;
     case 'crash':
-      return { text: `n${ev.n} crashes`, cls: 'fault' };
+      return { msg: ['ev.crash', { n: ev.n }], cls: 'fault' };
     case 'restart':
-      return { text: `n${ev.n} restarts from its disk state`, cls: 'fault' };
+      return { msg: ['ev.restart', { n: ev.n }], cls: 'fault' };
     case 'partition':
-      return { text: `network splits ${fmtGroups(ev.groups)}`, cls: 'fault' };
+      return { msg: ['ev.split', { groups: fmtGroups(ev.groups) }], cls: 'fault' };
     case 'heal':
-      return { text: 'partition heals', cls: 'fault' };
+      return { msg: ['ev.heal', {}], cls: 'fault' };
     case 'op': {
       const c = `c${ev.c}`;
-      if (ev.phase === 'invoke') return { text: `${c} sends ${ev.op}${ev.node != null ? ' to n' + ev.node : ''}`, cls: 'minor' };
-      if (ev.phase === 'retry') return { text: `${c} retries ${ev.op}${ev.node != null ? ' at n' + ev.node : ''}`, cls: 'minor' };
+      if (ev.phase === 'invoke') return { msg: ['ev.send', { c, op: ev.op, node: ev.node }], cls: 'minor' };
+      if (ev.phase === 'retry') return { msg: ['ev.retry', { c, op: ev.op, node: ev.node }], cls: 'minor' };
       if (ev.phase === 'ok') {
         const isGet = ev.op.startsWith('get');
         const res = isGet ? ` = ${ev.result == null ? 'nil' : ev.result}` : ' ok';
-        return { text: `${c} ${ev.op}${res}${ev.node != null ? ' (n' + ev.node + ')' : ''}` };
+        return { msg: ['ev.ok', { c, op: ev.op, res, node: ev.node }] };
       }
-      if (ev.phase === 'unknown') return { text: `${c} gives up on ${ev.op}, outcome unknown` };
+      if (ev.phase === 'unknown') return { msg: ['ev.unknown', { c, op: ev.op }] };
       return null;
     }
     case 'violation':
-      return { text: plainViolation(ev.text), cls: 'violation' };
+      return { msg: ['ev.violation', { raw: ev.text }], cls: 'violation' };
   }
   return null;
 }
@@ -181,7 +179,7 @@ export function buildModel(trace) {
   const s = initState(trace);
   const snaps = [];
   let openPartition = null;
-  lines.push({ t: 0, text: `${trace.nodes} nodes start as followers, term 0`, cls: 'minor', idx: 0 });
+  lines.push({ t: 0, msg: ['ev.start', { n: trace.nodes }], cls: 'minor', idx: 0 });
 
   for (let i = 0; i < events.length; i++) {
     const ev = events[i];
@@ -201,7 +199,7 @@ export function buildModel(trace) {
       if (m) m.lost = true;
     } else {
       const line = ev.k === 'violation' && ev.t !== vAt ? null : describe(ev, s);
-      if (line) lines.push({ t: ev.t, text: line.text, cls: line.cls || '', idx: i });
+      if (line) lines.push({ t: ev.t, msg: line.msg, cls: line.cls || '', idx: i });
       if (ev.k === 'role' && ev.role === 'leader') markers.elections.push({ t: ev.t, n: ev.n, term: ev.term });
       else if (ev.k === 'crash') markers.crashes.push({ t: ev.t, n: ev.n });
       else if (ev.k === 'restart') markers.restarts.push({ t: ev.t, n: ev.n });
@@ -231,7 +229,7 @@ export function buildModel(trace) {
   if (v) {
     markers.violation = { t: vAt != null ? vAt : duration, kind: v.kind, text: v.text };
     if (!lines.some((l) => l.cls === 'violation')) {
-      lines.push({ t: markers.violation.t, text: plainViolation(v.text), cls: 'violation', idx: events.length });
+      lines.push({ t: markers.violation.t, msg: ['ev.violation', { raw: v.text }], cls: 'violation', idx: events.length });
     }
   }
 
@@ -247,7 +245,12 @@ export function buildModel(trace) {
   return model;
 }
 
-const sec = (ms) => (ms / 1000).toFixed(3) + '\u00a0s';
+/* Rebuild the violation story in the current language (after a switch). */
+export function retell(model) {
+  if (model && model.trace.violation) model.story = story(model);
+}
+
+const sec = (ms) => fmtSec(ms) + '\u00a0s';
 
 /*
  * not-linearizable, read back out of the trace. The checker's text names the
@@ -338,13 +341,11 @@ function story(model) {
       const [a, b] = wins;
       out.nodes.add(a.n).add(b.n);
       out.from = a.t;
-      out.text = `n${a.n} won the election for term ${term} at ${sec(a.t)}. ` +
-        `At ${sec(b.t)}, n${b.n} won the same term.`;
+      out.text = t('st.twoLeaders', { a: a.n, b: b.n, term, ta: sec(a.t), tb: sec(b.t) });
     } else {
-      out.text = `Two nodes led term ${term}.`;
+      out.text = t('st.twoLeadersOnly', { term });
     }
-    out.invariant = 'Election safety allows one leader per term, ever. ' +
-      'Two leaders in one term can each commit a different entry at the same index.';
+    out.invariant = t('inv.two-leaders');
   } else if (v.kind === 'diverged') {
     const m = /node (\d+) .*index (\d+)/.exec(v.text);
     if (conflict && (!m || (+m[1] === conflict.n && +m[2] === conflict.idx))) {
@@ -352,53 +353,48 @@ function story(model) {
       out.nodes.add(f.n).add(conflict.n);
       out.from = f.t;
       out.index = conflict.idx;
-      out.text = `n${f.n} applied a term ${f.term} entry at index ${conflict.idx} at ${sec(f.t)}. ` +
-        `At ${sec(conflict.t)}, n${conflict.n} applied a term ${conflict.term} entry at the same index.`;
+      out.text = t('st.diverged', {
+        a: f.n, termA: f.term, idx: conflict.idx, ta: sec(f.t),
+        b: conflict.n, termB: conflict.term, tb: sec(conflict.t),
+      });
     } else {
-      out.text = plainViolation(v.text) + '.';
+      out.text = violationText(v.text) + '.';
     }
-    out.invariant = 'State machine safety: every node applies the same entry at each index. ' +
-      'These replicas now hold different data, so a read depends on which node answers.';
+    out.invariant = t('inv.diverged');
   } else if (v.kind === 'lost-commit') {
     out.from = v.at;
-    out.text = plainViolation(v.text) + '.';
-    out.invariant = 'Leader completeness: an entry committed in one term is in the log of every later leader. ' +
-      'A leader without it will overwrite it on its followers, undoing a write the cluster already confirmed.';
+    out.text = violationText(v.text) + '.';
+    out.invariant = t('inv.lost-commit');
   } else if (v.kind === 'apply-order') {
-    out.text = plainViolation(v.text) + '.';
-    out.invariant = 'A node applies its log in order, each index once, starting from 1 after every restart.';
+    out.text = violationText(v.text) + '.';
+    out.invariant = t('inv.apply-order');
   } else if (v.kind === 'old-term-commit') {
     out.from = v.at;
-    out.text = plainViolation(v.text) + '.';
-    out.invariant = 'Figure 8: a leader commits only an entry of its own term by counting copies; ' +
-      'older entries commit underneath it. An old entry stored on a majority can still be overwritten by a later leader.';
+    out.text = violationText(v.text) + '.';
+    out.invariant = t('inv.old-term-commit');
   } else if (v.kind === 'not-linearizable') {
     const sr = model.stale;
     if (sr) staleStory(model, sr, out);
     else {
-      const t = plainViolation(v.text);
-      out.text = t.charAt(0).toUpperCase() + t.slice(1) + '.';
+      const x = violationText(v.text);
+      out.text = x.charAt(0).toUpperCase() + x.slice(1) + '.';
     }
-    out.invariant = 'Linearizability: each operation must look like it took effect at one instant ' +
-      'between its call and its reply. No such order explains what this client saw.';
+    out.invariant = t('inv.not-linearizable');
   } else if (v.kind === 'no-progress') {
     out.from = trace.faultUntil != null ? trace.faultUntil : null;
-    out.text = `Faults stopped at ${sec(trace.faultUntil ?? 10000)}. ` +
-      `At ${sec(trace.end ?? model.duration)} the cluster still had no leader or no completed client operation.`;
-    out.invariant = 'Progress: once the faults stop, the cluster must elect a leader and serve clients again.';
+    out.text = t('st.noProgress', { from: sec(trace.faultUntil ?? 10000), end: sec(trace.end ?? model.duration) });
+    out.invariant = t('inv.no-progress');
   } else if (v.kind === 'stuck-op') {
     out.from = trace.faultUntil != null ? trace.faultUntil : null;
-    const t = plainViolation(v.text);
-    out.text = t.charAt(0).toUpperCase() + t.slice(1) + '.';
-    out.invariant = 'Progress: once the faults stop and the cluster has had a second to settle, ' +
-      'every operation a client sends must complete.';
+    const x = violationText(v.text);
+    out.text = x.charAt(0).toUpperCase() + x.slice(1) + '.';
+    out.invariant = t('inv.stuck-op');
   } else if (v.kind === 'commit-lag') {
     out.from = trace.end != null ? trace.end - 1500 : null;
-    out.text = plainViolation(v.text) + '.';
-    out.invariant = 'Progress: when clients go quiet, the leader commits everything it holds ' +
-      'and every node it can reach catches up.';
+    out.text = violationText(v.text) + '.';
+    out.invariant = t('inv.commit-lag');
   } else {
-    out.text = plainViolation(v.text);
+    out.text = violationText(v.text);
   }
   for (const m of (v.text || '').matchAll(/\b(?:n|node )(\d+)\b/g)) {
     const id = +m[1];
@@ -408,14 +404,14 @@ function story(model) {
 }
 
 /* Why a node that answered a read at time t was behind, in one sentence. */
-function nodeContext(model, id, t) {
-  const st = new Replayer(model).at(t);
+function nodeContext(model, id, at) {
+  const st = new Replayer(model).at(at);
   const n = st.nodes[id];
   if (!n || n.role !== 'leader') return '';
   const since = (who, term) => {
-    let at = null;
-    for (const e of model.markers.elections) if (e.n === who && e.term === term && e.t <= t) at = e.t;
-    return at;
+    let when = null;
+    for (const e of model.markers.elections) if (e.n === who && e.term === term && e.t <= at) when = e.t;
+    return when;
   };
   let newest = 0;
   for (let i = 1; i < st.nodes.length; i++) {
@@ -425,26 +421,23 @@ function nodeContext(model, id, t) {
   let maxTerm = n.term;
   for (let i = 1; i < st.nodes.length; i++) maxTerm = Math.max(maxTerm, st.nodes[i].term);
   const group = st.partition && st.partition.find((g) => g.includes(id));
-  const cut = group && group.length <= (st.nodes.length - 1) / 2
-    ? `n${id} was cut off${group.length > 1 ? ' with ' + group.filter((x) => x !== id).map((x) => 'n' + x).join(' and ') : ' on its own'} and `
-    : `n${id} `;
+  /* null: not cut off; [] alone; [ids] cut off together with those nodes */
+  const cut = group && group.length <= (st.nodes.length - 1) / 2 ? group.filter((x) => x !== id) : null;
   if (newest) {
     const o = st.nodes[newest];
-    const at = since(newest, o.term);
-    return `${cut}still thought it led term ${n.term}, but n${newest} had been leader of term ${o.term}` +
-      (at != null ? ` since ${sec(at)}.` : '.');
+    const when = since(newest, o.term);
+    return t('ctx.newer', { id, cut, term: n.term, newest, term2: o.term, since: when != null ? sec(when) : null });
   }
   if (maxTerm > n.term) {
-    return `${cut}still thought it led term ${n.term}, but the rest of the cluster had already moved on to term ${maxTerm}.`;
+    return t('ctx.moved', { id, cut, term: n.term, maxTerm });
   }
   const first = n.log.indexOf(n.term) + 1;
   if (first > 0 && n.commit < first) {
-    const at = since(id, n.term);
-    return `n${id} had become leader of term ${n.term}${at != null ? ' at ' + sec(at) : ''} and its first entry (index ${first}) ` +
-      'had not committed yet, so it had not applied every write its predecessor acknowledged.';
+    const when = since(id, n.term);
+    return t('ctx.fresh', { id, term: n.term, at: when != null ? sec(when) : null, first });
   }
   if (n.commit < st.maxCommit) {
-    return `n${id} had applied entries up to index ${n.commit}; the cluster had committed up to ${st.maxCommit}.`;
+    return t('ctx.behind', { id, commit: n.commit, max: st.maxCommit });
   }
   return '';
 }
@@ -452,8 +445,8 @@ function nodeContext(model, id, t) {
 /* Fill `out` for a stale read: who read what from whom, and what it missed. */
 function staleStory(model, sr, out) {
   const { get, key, value } = sr;
-  const val = (x) => (x == null ? 'nothing' : String(x));
-  const who = sr.node != null ? `n${sr.node}` : 'the cluster';
+  const val = (x) => (x == null ? t('sr.nothing') : String(x));
+  const who = sr.node != null ? `n${sr.node}` : t('sr.cluster');
   if (sr.node != null) out.nodes.add(sr.node);
   out.stale = sr;
   const parts = [];
@@ -464,30 +457,35 @@ function staleStory(model, sr, out) {
   });
 
   const wrote = sr.writer
-    ? (sr.writer.ret != null ? `, the value c${sr.writer.c} wrote at ${sec(sr.writer.ret)}` : `, the value c${sr.writer.c} tried to write at ${sec(sr.writer.invoke)}`)
+    ? (sr.writer.ret != null
+      ? t('sr.wrote', { c: sr.writer.c, at: sec(sr.writer.ret) })
+      : t('sr.triedWrite', { c: sr.writer.c, at: sec(sr.writer.invoke) }))
     : '';
+  const answered = (tail) => t('sr.answered', { at: sec(sr.answeredAt), who, c: get.c, key, val: val(value), empty: value == null, tail });
   if (sr.over) {
-    parts.push(`At ${sec(sr.answeredAt)} ${who} answered c${get.c}'s read of k${key} with ${val(value)}${value == null ? ', as if k' + key + ' had never been written' : wrote}.`);
-    parts.push(`But put k${key} = ${sr.over.value} by c${sr.over.c} had already finished at ${sec(sr.over.ret)}, before that read began at ${sec(get.invoke)}.`);
+    parts.push(answered(value == null ? t('sr.neverWritten', { key }) : wrote));
+    parts.push(t('sr.over', { key, v: sr.over.value, c: sr.over.c, done: sec(sr.over.ret), began: sec(get.invoke) }));
     out.from = sr.writer && sr.writer.invoke != null ? sr.writer.invoke : sr.over.invoke;
     if (sr.writer) row(sr.writer, { role: 'old' });
     row(sr.over, { role: 'new' });
   } else if (sr.earlier) {
     const e = sr.earlier;
-    parts.push(`At ${sec(e.ret)} c${e.c} read k${key} from n${e.node} and got ${val(e.value)}, although put k${key} = ${value}` +
-      `${sr.writer ? ' by c' + sr.writer.c + ' had finished at ' + sec(sr.writer.ret) : ' had finished'}, before that read began. From then on ${val(e.value)} is the newer value.`);
-    parts.push(`At ${sec(sr.answeredAt)} ${who} answered ${e.c === get.c ? 'a later read by c' + get.c : 'a read by c' + get.c} with ${value}, going back to the older value.`);
+    parts.push(t('sr.earlier', {
+      at: sec(e.ret), c: e.c, key, node: e.node, got: val(e.value), value,
+      wc: sr.writer ? sr.writer.c : null, wdone: sr.writer ? sec(sr.writer.ret) : null,
+    }));
+    parts.push(t('sr.backTo', { at: sec(sr.answeredAt), who, later: e.c === get.c, c: get.c, value }));
     out.from = sr.writer ? sr.writer.invoke : e.invoke;
     if (sr.writer) row(sr.writer, { role: 'old' });
     if (sr.newer && sr.newer !== sr.writer) row(sr.newer, { role: 'new' });
     row(e, { role: 'read' });
     if (e.node != null) {
       const ctx = nodeContext(model, e.node, e.ret - 1);
-      if (ctx) parts.push('At that first read, ' + ctx.charAt(0) + ctx.slice(1));
+      if (ctx) parts.push(t('ctx.atFirst', { ctx }));
     }
   } else {
-    parts.push(`At ${sec(sr.answeredAt)} ${who} answered c${get.c}'s read of k${key} with ${val(value)}${wrote}.`);
-    parts.push(`No order of the ${sr.ops} operations on k${key} fits that answer together with the others.`);
+    parts.push(answered(wrote));
+    parts.push(t('sr.noOrder', { n: sr.ops, key }));
     out.from = sr.writer ? sr.writer.invoke : get.invoke;
     if (sr.writer) row(sr.writer, { role: 'old' });
   }

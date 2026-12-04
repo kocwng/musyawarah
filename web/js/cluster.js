@@ -5,6 +5,7 @@
  */
 
 import { inFlight, divergedIndexes } from './model.js';
+import { t as tr } from './i18n.js';
 
 const TAU = Math.PI * 2;
 
@@ -114,7 +115,7 @@ export class ClusterView {
       font(ctx, 600, 12, 'semi-expanded');
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      const txt = 'partition  ' + state.partition.map((g) => g.map((x) => 'n' + x).join(' ')).join('  /  ');
+      const txt = tr('cv.partition') + '  ' + state.partition.map((g) => g.map((x) => 'n' + x).join(' ')).join('  /  ');
       if (L.narrow) {
         ctx.textAlign = 'center';
         ctx.fillText(txt, L.cx, L.cy + L.R + L.nr + 40);
@@ -320,7 +321,7 @@ export class ClusterView {
     font(ctx, 700, Math.round(r * 0.72), 'expanded');
     ctx.fillText(String(n.term), p.x, p.y + r * 0.2);
     font(ctx, 500, Math.max(8, Math.round(r * 0.3)), 'normal');
-    ctx.fillText('term', p.x, p.y + r * 0.58);
+    ctx.fillText(tr('cv.term'), p.x, p.y + r * 0.58);
 
     // name + role, outside the circle along the radius
     const d = r + (L.narrow ? 16 : 22);
@@ -329,7 +330,7 @@ export class ClusterView {
     const cos = Math.cos(p.a);
     ctx.textAlign = Math.abs(cos) < 0.3 ? 'center' : cos > 0 ? 'left' : 'right';
     const above = Math.sin(p.a) < -0.3;
-    const roleWord = n.crashed ? 'crashed' : n.role;
+    const roleWord = tr(n.crashed ? 'role.crashed' : 'role.' + n.role);
     ctx.fillStyle = isBad ? C.red : n.crashed ? C.mute : C.ink;
     font(ctx, 800, L.narrow ? 13 : 15, 'expanded');
     const nameY = above ? ly - (L.narrow ? 12 : 14) : ly + 4;
@@ -358,7 +359,7 @@ export class ClusterView {
       font(ctx, 800, L.narrow ? 15 : 20, 'expanded');
       ctx.fillText(model.trace.violation.kind, L.cx, L.cy + 2);
       font(ctx, 500, L.narrow ? 10 : 12, 'normal');
-      ctx.fillText('invariant broken', L.cx, L.cy + (L.narrow ? 16 : 22));
+      ctx.fillText(tr('cv.broken'), L.cx, L.cy + (L.narrow ? 16 : 22));
       return;
     }
     ctx.fillStyle = C.ink;
@@ -366,7 +367,7 @@ export class ClusterView {
     ctx.fillText(String(state.maxCommit), L.cx, L.cy + (L.narrow ? 4 : 8));
     font(ctx, 500, L.narrow ? 10 : 12, 'normal');
     ctx.fillStyle = C.mute;
-    ctx.fillText('entries agreed', L.cx, L.cy + (L.narrow ? 19 : 28));
+    ctx.fillText(tr('cv.agreed'), L.cx, L.cy + (L.narrow ? 19 : 28));
     let leader = 0;
     for (let i = 1; i < state.nodes.length; i++) {
       const n = state.nodes[i];
@@ -374,7 +375,7 @@ export class ClusterView {
     }
     ctx.fillStyle = leader ? C.ink : C.mute;
     font(ctx, 600, L.narrow ? 10 : 12, 'semi-expanded');
-    ctx.fillText(leader ? `leader n${leader}, term ${state.nodes[leader].term}` : 'no leader', L.cx, L.cy + (L.narrow ? 33 : 46));
+    ctx.fillText(leader ? tr('cv.leader', { n: leader, term: state.nodes[leader].term }) : tr('cv.noLeader'), L.cx, L.cy + (L.narrow ? 33 : 46));
   }
 
   /* Faint dotted line from a waiting client to the node it asked. */
@@ -405,10 +406,10 @@ export class ClusterView {
   drawClients(model, state, t, stale) {
     const { ctx, colors: C, L } = this;
     const status = (cl) => {
-      if (cl.phase === 'invoke') return cl.node != null ? `waiting on n${cl.node}` : 'waiting';
-      if (cl.phase === 'retry') return cl.node != null ? `retrying at n${cl.node}` : 'retrying';
-      if (cl.phase === 'ok') return cl.node != null ? `ok from n${cl.node}` : 'ok';
-      if (cl.phase === 'unknown') return 'gave up, outcome unknown';
+      if (cl.phase === 'invoke') return cl.node != null ? tr('cl.waitingOn', { n: cl.node }) : tr('cl.waiting');
+      if (cl.phase === 'retry') return cl.node != null ? tr('cl.retryingAt', { n: cl.node }) : tr('cl.retrying');
+      if (cl.phase === 'ok') return cl.node != null ? tr('cl.okFrom', { n: cl.node }) : tr('cl.ok');
+      if (cl.phase === 'unknown') return tr('cl.unknown');
       return '';
     };
     const opText = (op, phase, result) =>
@@ -438,11 +439,11 @@ export class ClusterView {
       ctx.fillText(opText(cl.op, cl.phase, cl.result), x, p.y + (L.narrow ? 27 : 30));
       ctx.fillStyle = isStale ? C.red : pending ? C.ink : C.mute;
       font(ctx, 500, L.narrow ? 10 : 11, 'normal');
-      ctx.fillText(isStale ? `from n${stale.node}, stale` : status(cl), x, p.y + (L.narrow ? 40 : 45));
+      ctx.fillText(isStale ? tr('cl.stale', { n: stale.node }) : status(cl), x, p.y + (L.narrow ? 40 : 45));
       if (!L.narrow && cl.prev) {
         ctx.fillStyle = C.mute;
         ctx.globalAlpha = 0.75;
-        ctx.fillText('before: ' + opText(cl.prev.op, cl.prev.phase, cl.prev.result) +
+        ctx.fillText(tr('cl.before') + opText(cl.prev.op, cl.prev.phase, cl.prev.result) +
           (cl.prev.phase === 'unknown' ? ' ?' : ''), x, p.y + 61);
         ctx.globalAlpha = 1;
       }
@@ -513,11 +514,11 @@ export class ClusterView {
     ctx.textAlign = 'left';
     ctx.fillStyle = C.ink;
     font(ctx, 800, L.narrow ? 12 : 13, 'expanded');
-    ctx.fillText('logs', g.x0, g.y0 + 10);
+    ctx.fillText(tr('lg.logs'), g.x0, g.y0 + 10);
     ctx.textAlign = 'right';
     font(ctx, 500, L.narrow ? 10 : 11, 'normal');
     ctx.fillStyle = C.mute;
-    ctx.fillText('commit', g.x1, g.y0 + 10);
+    ctx.fillText(tr('lg.commit'), g.x1, g.y0 + 10);
     // index ruler
     const rulerY = g.y0 + 26;
     const every = g.stride * 5 > 40 ? 5 : 10;
@@ -569,7 +570,7 @@ export class ClusterView {
         ctx.fillStyle = C.mute;
         ctx.textAlign = 'left';
         font(ctx, 500, L.narrow ? 10 : 11, 'normal');
-        ctx.fillText(`… ends at ${n.log.length}`, ax0, by + g.bh / 2);
+        ctx.fillText(tr('lg.endsAt', { n: n.log.length }), ax0, by + g.bh / 2);
       }
       let prevTerm; // label the first visible run too
       for (let idx = start; idx <= Math.min(end, n.log.length); idx++) {

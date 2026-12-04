@@ -77,9 +77,26 @@ button { font: inherit; color: inherit; }
   grid-template-columns: auto minmax(0, 1fr);
   align-items: end;
   gap: 48px;
-  padding-top: 28px;
+  position: relative;
+  padding-top: 52px;
   padding-bottom: 18px;
 }
+
+/* Language toggle, top right of the hero. */
+.lang { position: absolute; top: 14px; right: var(--gutter); display: flex; gap: 2px; }
+.lang button {
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  padding: 2px 5px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--mute);
+}
+.lang button[aria-pressed="true"] { color: var(--ink); border-bottom-color: var(--ink); }
+.lang button:hover { color: var(--ink); }
 
 .hero h1 {
   font-size: clamp(40px, 5.6vw, 72px);
@@ -446,7 +463,8 @@ footer { margin-top: 88px; padding-bottom: 48px; }
 
 @media (max-width: 760px) {
   :root { --gutter: 16px; }
-  .hero { grid-template-columns: minmax(0, 1fr); gap: 14px; padding-top: 24px; padding-bottom: 16px; }
+  .hero { grid-template-columns: minmax(0, 1fr); gap: 14px; padding-top: 46px; padding-bottom: 16px; }
+  .lang { top: 10px; right: calc(var(--gutter) - 5px); }
   .pitch { justify-self: start; }
   .pitch p { font-size: 15px; }
   .runline .try { margin-left: 0; width: 100%; }

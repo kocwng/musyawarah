@@ -4,6 +4,7 @@
  */
 
 import { readColors } from './cluster.js';
+import { fmtNum } from './i18n.js';
 
 function font(ctx, weight, size, stretch = 'normal') {
   ctx.font = `${weight} ${stretch} ${size}px Archivo, "Helvetica Neue", Arial, sans-serif`;
@@ -97,7 +98,7 @@ export class Timeline {
     for (let s = 0; s <= dur; s += step) {
       const x = this.x(s);
       ctx.fillRect(x - 0.5, base + 8, 1, 4);
-      ctx.fillText(s / 1000 + 's', Math.min(Math.max(x, 10), w - 10), h - 4);
+      ctx.fillText(fmtNum(s / 1000, 0, 3) + 's', Math.min(Math.max(x, 10), w - 10), h - 4);
     }
 
     // elections: ticks above the axis with the term

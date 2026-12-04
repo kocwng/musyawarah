@@ -7,11 +7,12 @@
  */
 
 import { lineCount } from './model.js';
+import { t, fmtSec } from './i18n.js';
 
 const BEFORE = 80;
 const AFTER = 24;
 
-const fmt = (t) => (t / 1000).toFixed(3) + 's';
+const fmt = (ms) => fmtSec(ms) + 's';
 
 export class EventLog {
   constructor(el, onSeek) {
@@ -38,9 +39,23 @@ export class EventLog {
     this.sync(0);
   }
 
-  sync(t) {
+  /* Redraw the visible lines in the current language, scroll left alone. */
+  refresh(at) {
     if (!this.model) return;
-    const n = lineCount(this.model, t);
+    const top = this.el.scrollTop;
+    const hold = this.userScrollUntil;
+    this.shown = -1;
+    this.userScrollUntil = 0;
+    this.sync(at);
+    if (performance.now() < hold) {
+      this.el.scrollTop = top;
+      this.userScrollUntil = hold;
+    }
+  }
+
+  sync(at) {
+    if (!this.model) return;
+    const n = lineCount(this.model, at);
     if (n === this.shown || performance.now() < this.userScrollUntil) return;
     this.shown = n;
     const lines = this.model.lines;
@@ -58,7 +73,7 @@ export class EventLog {
       time.textContent = fmt(l.t);
       const txt = document.createElement('span');
       txt.className = 'x';
-      txt.textContent = l.text;
+      txt.textContent = t(...l.msg);
       li.append(time, txt);
       frag.append(li);
     }

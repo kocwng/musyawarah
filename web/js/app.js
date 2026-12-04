@@ -5,30 +5,13 @@
  */
 
 import { loadEngine, loadTraceUrl, BUGS, MAX_SEED } from './engine.js';
-import { buildModel, Replayer, plainViolation } from './model.js';
+import { buildModel, Replayer, retell } from './model.js';
 import { ClusterView, readColors } from './cluster.js';
 import { Timeline } from './timeline.js';
 import { EventLog } from './eventlog.js';
+import { t, fmtInt, fmtSec, fmtNum, switchLang, applyStatic, violationText } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
-
-const BUG_TEXT = {
-  'none': 'Correct Raft. A sweep should come back clean.',
-  'forget-vote': 'A node forgets its vote when it crashes, so it can vote twice in one term.',
-  'skip-log-check': 'Votes are granted without checking that the candidate’s log is up to date.',
-  'commit-old-term': 'A leader commits an entry from an older term by counting replicas (Figure 8).',
-  'trust-leader-commit': 'A follower trusts the leader’s commit index past what it actually checked.',
-  'stale-read': 'A leader answers reads from its own state without checking it is still leader (§8).',
-};
-
-/* Why the bug lets the invariant break, for the violation note. */
-const CAUSE = {
-  'forget-vote': 'A node that crashes after voting comes back without its vote, so it can vote twice in one term.',
-  'skip-log-check': 'Votes are granted without comparing logs, so a candidate missing committed entries can win and overwrite them.',
-  'commit-old-term': 'A leader marks an entry from an older term committed by counting replicas. A later leader can still overwrite it (Figure 8).',
-  'trust-leader-commit': 'A follower moves its commit index up to the leader’s, past entries it never checked, and applies one that does not match.',
-  'stale-read': 'A node that believes it leads answers reads from its own state machine without checking that it still does, so a deposed or freshly elected leader can hand out a value the cluster has already replaced.',
-};
 
 const SPEEDS = [0.25, 0.5, 1, 2, 4, 8];
 const SWEEP_COUNT = 1000;
@@ -47,6 +30,13 @@ const app = {
   sweeping: false,
   stopHunt: false,
   startAt: null,
+  /* What the text around the replay says, kept as data so a language switch
+     can redraw it: status line messages, the lead note, sweep and search
+     progress. */
+  status: [],
+  lead: null,
+  sw: null,
+  hunt: null,
 };
 
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -54,9 +44,8 @@ const cluster = new ClusterView($('cluster'));
 const timeline = new Timeline($('timeline'), (t) => seek(t, true));
 const eventLog = new EventLog($('log'), (t) => seek(t, false));
 
-const fmtS = (ms) => (ms / 1000).toFixed(3);
+const fmtS = (ms) => fmtSec(ms);
 const NONE = new Set();
-const fmtInt = (n) => Number(n).toLocaleString('en-US');
 
 /* ---------- playback ---------- */
 
@@ -74,17 +63,28 @@ function seek(t, scrubbing) {
 function setPlaying(on) {
   if (on && app.model && app.t >= stopTime()) app.t = 0;
   app.playing = !!on && !!app.model;
-  const btn = $('play');
-  btn.classList.toggle('is-playing', app.playing);
-  btn.setAttribute('aria-label', app.playing ? 'Pause' : 'Play');
-  btn.querySelector('.label').textContent = app.playing ? 'Pause' : 'Play';
+  $('play').classList.toggle('is-playing', app.playing);
+  renderPlay();
   app.dirty = true;
+}
+
+function renderPlay() {
+  const btn = $('play');
+  const word = t(app.playing ? 'pause' : 'play');
+  btn.setAttribute('aria-label', word);
+  btn.querySelector('.label').textContent = word;
 }
 
 function setSpeed(s) {
   app.speed = s;
   for (const b of document.querySelectorAll('#speed button')) {
     b.setAttribute('aria-pressed', String(+b.dataset.speed === s));
+  }
+}
+
+function renderSpeeds() {
+  for (const b of document.querySelectorAll('#speed button')) {
+    b.textContent = fmtNum(+b.dataset.speed, 0, 2) + '\u00d7';
   }
 }
 
@@ -123,7 +123,7 @@ function render() {
   $('now').textContent = fmtS(app.t);
   const tl = $('timeline');
   tl.setAttribute('aria-valuenow', String(Math.round(app.t)));
-  tl.setAttribute('aria-valuetext', fmtS(app.t) + ' seconds');
+  tl.setAttribute('aria-valuetext', t('aria.seconds', { s: fmtS(app.t) }));
 
   // The note keeps its space from the start so nothing jumps when it appears.
   const panel = $('violation');
@@ -145,39 +145,16 @@ function showTrace(trace, autoplay = true) {
   timeline.resize();
   eventLog.setModel(model);
 
-  $('dur').textContent = fmtS(model.duration);
   $('timeline').setAttribute('aria-valuemax', String(Math.round(model.duration)));
   $('run-seed').textContent = trace.seed;
   $('run-bug').textContent = trace.bug;
-  $('cluster').setAttribute('aria-label',
-    `Replay of seed ${trace.seed} with bug ${trace.bug}: ${trace.nodes} nodes, ${trace.clients} clients` +
-    (trace.violation ? `, ends in ${trace.violation.kind}` : ''));
+  renderTraceText();
 
   const v = trace.violation;
-  if (v) {
-    const st = model.story;
-    $('v-kind').textContent = v.kind;
-    $('v-at').textContent = v.at != null ? `at ${fmtS(v.at)} s`
-      : st.stale ? `read answered at ${fmtS(model.markers.violation.t)} s, found in the client history`
-        : 'found in the full client history';
-    $('v-text').textContent = st.text;
-    renderHistory(st.hist, st.stale);
-    $('v-inv').textContent = st.invariant;
-    const cause = CAUSE[trace.bug];
-    const vc = $('v-cause');
-    vc.textContent = '';
-    if (cause) {
-      const b = document.createElement('b');
-      b.textContent = trace.bug;
-      vc.append(b, '. ' + cause);
-    }
-  }
-  if (!v) renderHistory(null);
   $('violation').hidden = !v;
   $('violation').classList.add('is-pending');
   document.body.classList.remove('has-violation');
   placeViolation();
-  renderStats(trace);
 
   /* A failing seed starts shortly before the story of its violation, so the
      moment arrives within seconds instead of a minute of steady state. */
@@ -193,11 +170,55 @@ function showTrace(trace, autoplay = true) {
   app.startAt = null;
   if (at != null) lead = Math.min(Math.max(0, at), model.duration);
   app.t = lead;
-  const note = $('run-lead');
-  note.hidden = at != null || !(lead > 0 && lead < model.duration);
-  note.textContent = `starting at ${fmtS(lead)} s, before the violation`;
+  app.lead = at == null && lead > 0 && lead < model.duration ? lead : null;
+  renderLead();
   setPlaying(autoplay && at == null && !reducedMotion);
   app.dirty = true;
+}
+
+/* Every piece of text that belongs to the loaded trace. */
+function renderTraceText() {
+  const model = app.model;
+  if (!model) return;
+  const trace = model.trace;
+  $('dur').textContent = fmtS(model.duration);
+  $('cluster').setAttribute('aria-label', t('aria.cluster', {
+    seed: trace.seed, bug: trace.bug, nodes: trace.nodes, clients: trace.clients,
+    kind: trace.violation ? trace.violation.kind : null,
+  }));
+  renderViolation();
+  renderStats(trace);
+}
+
+function renderViolation() {
+  const model = app.model;
+  const trace = model.trace;
+  const v = trace.violation;
+  if (!v) {
+    renderHistory(null);
+    return;
+  }
+  const st = model.story;
+  $('v-kind').textContent = v.kind;
+  $('v-at').textContent = v.at != null ? t('v.at', { s: fmtS(v.at) })
+    : st.stale ? t('v.atStale', { s: fmtS(model.markers.violation.t) })
+      : t('v.atHistory');
+  $('v-text').textContent = st.text;
+  renderHistory(st.hist, st.stale);
+  $('v-inv').textContent = st.invariant;
+  const vc = $('v-cause');
+  vc.textContent = '';
+  if (trace.bug !== 'none' && BUGS.includes(trace.bug)) {
+    const b = document.createElement('b');
+    b.textContent = trace.bug;
+    vc.append(b, '. ' + t('cause.' + trace.bug));
+  }
+}
+
+function renderLead() {
+  const note = $('run-lead');
+  note.hidden = app.lead == null;
+  note.textContent = app.lead == null ? '' : t('lead', { s: fmtS(app.lead) });
 }
 
 /*
@@ -227,7 +248,7 @@ function renderHistory(rows, stale) {
   const pct = (t) => (at.get(t) / (acc || 1)) * 100;
   const title = document.createElement('p');
   title.className = 'h-title';
-  title.textContent = `Operations on k${stale.key}, from call to answer. Long gaps drawn shorter.`;
+  title.textContent = t('hist.title', { key: stale.key });
   box.append(title);
   for (const r of rows) {
     const row = document.createElement('div');
@@ -236,7 +257,7 @@ function renderHistory(rows, stale) {
     label.className = 'h-op';
     const who = document.createElement('b');
     who.textContent = 'c' + r.c;
-    label.append(who, ' ' + r.text + (r.role !== 'old' && r.role !== 'new' && r.node != null ? ` from n${r.node}` : ''));
+    label.append(who, ' ' + r.text + (r.role !== 'old' && r.role !== 'new' && r.node != null ? t('hist.from', { n: r.node }) : ''));
     const track = document.createElement('span');
     track.className = 'h-track';
     const bar = document.createElement('i');
@@ -245,7 +266,7 @@ function renderHistory(rows, stale) {
     bar.style.width = `max(3px, ${pct(end) - pct(r.t0)}%)`;
     if (r.t1 == null) bar.className = 'open';
     track.append(bar);
-    row.title = `${fmtS(r.t0)} to ${r.t1 != null ? fmtS(r.t1) + ' s' : 'no answer'}`;
+    row.title = t('hist.span', { a: fmtS(r.t0), b: r.t1 != null ? fmtS(r.t1) : null });
     row.append(label, track);
     box.append(row);
   }
@@ -285,21 +306,21 @@ function fitViolation() {
 function renderStats(trace) {
   const s = trace.stats || {};
   const rows = [
-    ['messages', s.messages],
-    ['dropped', s.dropped],
-    ['crashes', s.crashes],
-    ['partitions', s.partitions],
-    ['leaders elected', s.leadersElected],
-    ['ops ok', s.opsOk],
-    ['ops unknown', s.opsUnknown],
-    ['highest commit', s.maxCommit],
+    ['stat.messages', s.messages],
+    ['stat.dropped', s.dropped],
+    ['stat.crashes', s.crashes],
+    ['stat.partitions', s.partitions],
+    ['stat.leaders', s.leadersElected],
+    ['stat.opsOk', s.opsOk],
+    ['stat.opsUnknown', s.opsUnknown],
+    ['stat.maxCommit', s.maxCommit],
   ];
   const dl = $('stats');
   dl.textContent = '';
   for (const [k, val] of rows) {
     const div = document.createElement('div');
     const dt = document.createElement('dt');
-    dt.textContent = k;
+    dt.textContent = t(k);
     const dd = document.createElement('dd');
     dd.textContent = val == null ? '–' : fmtInt(val);
     div.append(dd, dt);
@@ -317,9 +338,18 @@ function writeHash(seed, bug) {
   if (location.hash !== h) history.replaceState(null, '', h);
 }
 
+function setStatus(...msgs) {
+  app.status = msgs;
+  renderStatus();
+}
+
+function renderStatus() {
+  $('run-status').textContent = app.status.map(([k, p]) => t(k, p)).join(' ');
+}
+
 async function runSeed(seed, bug) {
-  const status = $('run-status');
-  status.textContent = app.engine.mode === 'wasm' ? `Running seed ${seed}…` : '';
+  if (app.engine.mode === 'wasm') setStatus(['st.running', { seed }]);
+  else setStatus();
   await new Promise((r) => setTimeout(r, 0));
   try {
     const t0 = performance.now();
@@ -329,17 +359,15 @@ async function runSeed(seed, bug) {
     if (app.engine.mode === 'wasm') {
       const v = trace.violation;
       const simulated = v && v.at != null ? v.at : trace.end;
-      status.textContent = `Simulated ${fmtS(simulated)} s of virtual time in ${ms.toFixed(0)} ms.`;
+      setStatus(['st.simulated', { s: () => fmtS(simulated), ms: () => fmtInt(Math.round(ms)) }]);
       writeHash(seed, bug);
     } else {
       $('seed').value = trace.seed;
-      status.textContent = bug && trace.bug !== BUGS[bug]
-        ? `Recorded sample uses ${trace.bug}; other bugs need the WebAssembly build.`
-        : 'Recorded sample.';
+      setStatus(bug && trace.bug !== BUGS[bug] ? ['st.sampleOther', { bug: trace.bug }] : ['st.sample', {}]);
     }
   } catch (err) {
     console.error(err);
-    status.textContent = `Could not run: ${err.message}`;
+    setStatus(['st.couldNot', { msg: err.message }]);
   }
 }
 
@@ -350,58 +378,69 @@ async function sweep() {
   app.sweeping = true;
   const bug = +$('bug').value;
   const start = Math.min(readSeed(), MAX_SEED - SWEEP_COUNT + 1);
-  const out = $('sweep-out');
   const btn = $('sweep');
   btn.disabled = true;
-  out.hidden = false;
-  let checked = 0, failed = 0, first = null;
+  $('sweep-out').hidden = false;
+  const w = { start, bug, checked: 0, failed: 0, first: null, ms: 0, done: false, error: null };
+  app.sw = w;
   const t0 = performance.now();
   const paint = (done) => {
-    const ms = performance.now() - t0;
-    $('sw-checked').textContent = fmtInt(checked);
-    $('sw-failed').textContent = fmtInt(failed);
-    $('sw-time').textContent = (ms / 1000).toFixed(2);
-    $('sw-range').textContent = `seeds ${fmtInt(start)} to ${fmtInt(start + SWEEP_COUNT - 1)}, bug ${BUGS[bug]}`;
-    $('sw-failed-wrap').classList.toggle('is-bad', failed > 0);
-    const f = $('sw-first');
-    if (first) {
-      f.hidden = false;
-      $('sw-first-seed').textContent = first.seed;
-      $('sw-first-after').textContent = fmtInt(first.seed - start + 1);
-      $('sw-first-kind').textContent = first.kind;
-      $('sw-first-text').textContent = plainViolation(first.text);
-      $('sw-replay').dataset.seed = first.seed;
-      $('sw-replay').dataset.bug = bug;
-      $('sw-replay').textContent = `Replay seed ${first.seed}`;
-    } else {
-      f.hidden = true;
-    }
-    $('sw-clean').hidden = !(done && !first);
-    if (done && !first) {
-      $('sw-clean-text').textContent = BUGS[bug] === 'none'
-        ? 'Every invariant held on every seed.'
-        : `Every invariant held on these seeds. ${BUGS[bug]} needs a rarer schedule; try the next range.`;
-      $('sw-next').hidden = BUGS[bug] === 'none' || start + SWEEP_COUNT > MAX_SEED;
-      $('sw-next').dataset.start = start + SWEEP_COUNT;
-    }
+    w.ms = performance.now() - t0;
+    w.done = done;
+    renderSweep();
   };
   try {
     for (let s = start; s < start + SWEEP_COUNT; s += SWEEP_CHUNK) {
       const n = Math.min(SWEEP_CHUNK, start + SWEEP_COUNT - s);
       const r = app.engine.sweep(s, n, bug);
-      checked += r.checked;
-      failed += r.failed;
-      if (r.first && (!first || r.first.seed < first.seed)) first = r.first;
+      w.checked += r.checked;
+      w.failed += r.failed;
+      if (r.first && (!w.first || r.first.seed < w.first.seed)) w.first = r.first;
       paint(false);
       await new Promise((res) => setTimeout(res, 0));
     }
     paint(true);
   } catch (err) {
     console.error(err);
-    $('sw-range').textContent = `Sweep stopped: ${err.message}`;
+    w.error = err.message;
+    renderSweep();
   } finally {
     btn.disabled = false;
     app.sweeping = false;
+  }
+}
+
+/* The sweep result, from app.sw. */
+function renderSweep() {
+  const w = app.sw;
+  if (!w) return;
+  const { start, bug, first, done } = w;
+  $('sw-checked').textContent = fmtInt(w.checked);
+  $('sw-failed').textContent = fmtInt(w.failed);
+  $('sw-time').textContent = fmtNum(w.ms / 1000, 2);
+  $('sw-range').textContent = w.error != null
+    ? t('sw.stopped', { msg: w.error })
+    : t('sw.range', { a: fmtInt(start), b: fmtInt(start + SWEEP_COUNT - 1), bug: BUGS[bug] });
+  $('sw-failed-wrap').classList.toggle('is-bad', w.failed > 0);
+  const f = $('sw-first');
+  if (first) {
+    f.hidden = false;
+    $('sw-first-line').innerHTML = t('sw.first', { seed: Number(first.seed), after: fmtInt(first.seed - start + 1) });
+    $('sw-first-kind').textContent = first.kind;
+    $('sw-first-text').textContent = violationText(first.text);
+    $('sw-replay').dataset.seed = first.seed;
+    $('sw-replay').dataset.bug = bug;
+    $('sw-replay').textContent = t('sw.replay', { seed: first.seed });
+  } else {
+    f.hidden = true;
+  }
+  $('sw-clean').hidden = !(done && !first);
+  if (done && !first) {
+    $('sw-clean-text').textContent = BUGS[bug] === 'none'
+      ? t('sw.allHeld')
+      : t('sw.someHeld', { bug: BUGS[bug] });
+    $('sw-next').hidden = BUGS[bug] === 'none' || start + SWEEP_COUNT > MAX_SEED;
+    $('sw-next').dataset.start = start + SWEEP_COUNT;
   }
 }
 
@@ -419,17 +458,16 @@ async function hunt(name) {
   app.sweeping = true;
   app.stopHunt = false;
   const tryBox = $('try');
-  const label = $('try-label');
-  const idle = label.textContent;
   tryBox.classList.add('is-hunting');
   $('try-stop').hidden = false;
   $('sweep').disabled = true;
-  const status = $('run-status');
+  app.hunt = { name, s: 0 };
   let found = null, s = 0, chunk = 10;
   const t0 = performance.now();
   try {
     while (s < HUNT_LIMIT && !found && !app.stopHunt) {
-      label.textContent = `Searching ${name}: ${fmtInt(s)} seeds checked`;
+      app.hunt.s = s;
+      renderTry();
       const n = Math.min(chunk, HUNT_LIMIT - s);
       const c0 = performance.now();
       found = app.engine.sweep(s, n, bug).first;
@@ -440,26 +478,34 @@ async function hunt(name) {
     }
   } catch (err) {
     console.error(err);
-    status.textContent = `Search stopped: ${err.message}`;
+    setStatus(['st.searchStopped', { msg: err.message }]);
   } finally {
     app.sweeping = false;
     tryBox.classList.remove('is-hunting');
     $('try-stop').hidden = true;
     $('sweep').disabled = false;
-    label.textContent = idle;
+    app.hunt = null;
+    renderTry();
   }
-  const secs = ((performance.now() - t0) / 1000).toFixed(1);
+  const took = (performance.now() - t0) / 1000;
+  const secs = () => fmtNum(took, 1);
   if (!found) {
-    status.textContent = app.stopHunt
-      ? `Stopped after ${fmtInt(s)} seeds of ${name} with no failure (${secs} s).`
-      : `No failure for ${name} in seeds 0 to ${fmtInt(HUNT_LIMIT - 1)}.`;
+    setStatus(app.stopHunt
+      ? ['st.huntStopped', { n: () => fmtInt(s), name, secs }]
+      : ['st.huntNone', { name, max: () => fmtInt(HUNT_LIMIT - 1) }]);
     return;
   }
   $('seed').value = found.seed;
   $('bug').value = String(bug);
   $('bug').dispatchEvent(new Event('change'));
   await runSeed(found.seed, bug);
-  status.textContent = `First failing seed for ${name} is ${fmtInt(found.seed)}, found after ${fmtInt(found.seed + 1)} seed${found.seed === 0 ? '' : 's'} in ${secs} s. ` + status.textContent;
+  setStatus(['st.huntFound', { name, seed: () => fmtInt(found.seed), count: found.seed + 1, n: () => fmtInt(found.seed + 1), secs }], ...app.status);
+}
+
+function renderTry() {
+  $('try-label').textContent = app.hunt
+    ? t('hunt.searching', { name: app.hunt.name, n: fmtInt(app.hunt.s) })
+    : t('try.label');
 }
 
 /* ---------- wiring ---------- */
@@ -472,13 +518,53 @@ function fillBugSelect() {
     o.textContent = name;
     sel.append(o);
   });
-  const desc = () => { $('bug-desc').textContent = BUG_TEXT[BUGS[+sel.value]]; };
-  sel.addEventListener('change', desc);
-  desc();
+  sel.addEventListener('change', renderBugDesc);
+  renderBugDesc();
+}
+
+function renderBugDesc() {
+  $('bug-desc').textContent = t('bug.short.' + BUGS[+$('bug').value]);
+}
+
+function renderMode() {
+  $('mode-note').textContent = t(!app.engine ? 'mode.loading' : app.engine.mode === 'wasm' ? 'mode.wasm' : 'mode.sample');
+}
+
+/*
+ * Language switch: everything is redrawn from state, so the replay keeps its
+ * time, play state and speed, and a running sweep or search keeps going.
+ */
+function renderText() {
+  applyStatic();
+  renderPlay();
+  renderSpeeds();
+  renderMode();
+  renderTry();
+  renderBugDesc();
+  $('sweep').textContent = t('sweep.btn', { n: fmtInt(SWEEP_COUNT) });
+  $('sw-next').textContent = t('sw.next', { n: fmtInt(SWEEP_COUNT) });
+  renderStatus();
+  renderSweep();
+}
+
+function changeLang(l) {
+  if (!switchLang(l)) return;
+  renderText();
+  if (app.model) {
+    retell(app.model);
+    renderTraceText();
+    renderLead();
+    placeViolation();
+    eventLog.refresh(app.t);
+  }
+  app.dirty = true;
 }
 
 function wire() {
   $('play').addEventListener('click', () => setPlaying(!app.playing));
+  for (const b of document.querySelectorAll('.lang button')) {
+    b.addEventListener('click', () => changeLang(b.dataset.lang));
+  }
   for (const b of document.querySelectorAll('#speed button')) {
     b.addEventListener('click', () => setSpeed(+b.dataset.speed));
   }
@@ -552,6 +638,7 @@ function applyHash() {
 }
 
 async function main() {
+  renderText();
   fillBugSelect();
   wire();
   setSpeed(app.speed);
@@ -561,9 +648,7 @@ async function main() {
   app.engine = await loadEngine({ forceSample: new URLSearchParams(location.search).has('samples') });
   const wasm = app.engine.mode === 'wasm';
   document.body.dataset.mode = app.engine.mode;
-  $('mode-note').textContent = wasm
-    ? 'Running the real simulator in this tab, compiled to WebAssembly.'
-    : 'Showing a recorded sample run. The WebAssembly build is not here yet.';
+  renderMode();
   $('sweep').disabled = !wasm;
   $('sweep-note').hidden = wasm;
   $('try').hidden = !wasm;
@@ -572,7 +657,7 @@ async function main() {
   if (traceUrl) {
     try {
       showTrace(await loadTraceUrl(traceUrl));
-      $('run-status').textContent = `Loaded ${traceUrl}.`;
+      setStatus(['st.loaded', { url: traceUrl }]);
     } catch (err) {
       console.error(err);
       await runSeed(readSeed(), hashBug);
